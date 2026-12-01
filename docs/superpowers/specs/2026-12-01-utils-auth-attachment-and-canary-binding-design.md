@@ -138,7 +138,8 @@ dubbo-3.3.7.jar 自带一套 Spring Security 集成（包 `org.apache.dubbo.spri
 
 - 请求已写入灰度授权时，取授权里的标签（例如 `kellen-local`）；没有授权时取 `stable`。
 - 路由由 `FleetJwtAuthenticationConverter` 从 `CanaryContext` 读出，传给缓存。第二部分保证认证时上下文已经写入，所以取缓存和随后的 `resolve` 用的是同一个路由。
-- 没带授权或授权无效的请求落在 `stable` 一路。
+- 不要求授权的实例（稳定实例）上，不带授权的请求落在 `stable` 一路。
+- 灰度核验没通过、随后会被拒绝的请求（没带授权而本实例要求授权，或授权无效）不读也不写缓存。灰度实例按约定都要求授权；user 的灰度实例上，业务上下文的提供方就是本实例，这类请求没有灰度上下文，结果却由灰度代码算出，按 `stable` 记下会被稳定实例使用。`CanaryGrantBindingFilter` 核验没通过时在请求上留标记，转换器见到标记就直接 `resolve`。（2026-12-01 整体复查 I1 补。）
 
 键的格式：
 
