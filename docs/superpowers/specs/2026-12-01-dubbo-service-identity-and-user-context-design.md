@@ -357,6 +357,7 @@ fleet:
 | 1. 关掉 Netty 默认主机名校验 | 模式不是 `off` 时，在任何 Netty `SslContext` 加载之前，由代码设置 `io.netty.handler.ssl.defaultEndpointVerificationAlgorithm=NONE`，随即自检 | 升到含 #16590 的 Dubbo（预计 3.3.8） | 属性生效时，reactor-netty 与 JDK 的 HTTP 客户端遇到主机名不符的证书仍然拒绝；自检失败就启动失败 |
 | 2. 读对端证书 | 按远端地址在 `PortUnificationExchanger.getServers()` 里找服务端，取连接，反射调 `getNioChannel()`，读通道属性 `ssl-session`。任何一步取不到都按“没有身份”处理 | 上游给 Triple 暴露 TLS 会话的公共接口 | 真实 Triple 加 TLS，提供方看到的身份等于调用方证书里的身份 |
 | 3. 消费端更换证书 | 身份来源通知证书已更换时，按 Dubbo 内部结构重建各连接客户端的 `SslContext`，之后新建的连接（含断线重连）出示新证书；已建立的连接不动（与上游 #16640 相同） | 升到含 #16640 的 Dubbo（预计 3.3.8） | 不刷新时断线重连仍出示原证书（上游修好后这条失败，提醒删除）；刷新后已建立的连接不变，断线重连出示新证书 |
+| 4. 不经过滤器链的调用求服务端期望 | 消费方建流时调用线程上没有期望的（Dubbo 自己建的引用，如取提供方元数据的 `MetadataService`、`MetadataServiceV2`：3.3.7 的 `MetadataUtils#referProxy` 取协议时不要包装，开了 auth 也只挂 `-default,consumersign`，没有消费方过滤器），反射读 `TripleClientCall` 的 `requestMetadata.service` 得到接口名（3.3.7 在调建流工厂前已赋值），用与期望过滤器相同的规则求期望；读不到仍按“没有期望”拒绝（utils 2.1.4） | 与服务端身份核对同删：Dubbo 提供核对服务端证书身份的扩展点 | 真实 Triple 加 TLS，照 `MetadataUtils` 建不带过滤器链的引用：框架接口在信任域内放行，表里的接口核对提供方，表里没有的严格模式拒绝、宽松模式只记“本该拒绝” |
 
 - 补丁 1 关掉的是整个 JVM 的 Netty 默认主机名校验，靠服务端身份核对顶上。已读源码确认：reactor-netty 的 HTTP 客户端会在每个连接上显式打开主机名校验；rag 调引擎用的是 JDK 客户端，不走 Netty。
 - 服务端身份核对用的是公共扩展点。3.3.8 起，如果能为每个引用配置期望的服务器名，就可以改用原生主机名校验去核对 DNS SAN，届时再评估删除。
@@ -914,6 +915,13 @@ fleet:
 | 统一重试见到“没有可用提供方”就按无提供方失败 | 这次尝试开始时目录正在复查，就仍按未发出重试 | 实测：目录复查恰在抛出与判类之间把提供方放回 |
 | 握手失败的排查入口：消费端 `NettyConnectionHandler` 的 TLS 报错 | 消费端 `SslClientTlsHandler` 的 ERROR 加 `NettyConnectionHandler` 的 “Channel error”，提供方 `SslServerTlsHandler` 的 ERROR | Dubbo 3.3.7 源码 |
 
+
+第六轮：实施 Task 15 第 4 步（12-02 晚）发现的问题，维护者 12-02 选“修成 2.1.4 再验收”：
+
+| 原写法 | 改为 | 依据 |
+|---|---|---|
+| 消费方建流前取期望过滤器放在调用线程上的期望，取不到就按“没有期望”拒绝 | 取不到时按调用自带的接口名用同一规则求期望（补丁 4）；接口名也读不到才拒绝 | 实测：strict 冷启动后 ai、ai-agent、message 取提供方元数据的调用每分钟各被拒十几次；Dubbo 3.3.7 `MetadataUtils#referProxy` 与 `TripleClientCall#start` 源码 |
+
 ## 实测记录
 
 - 实测代码在临时工作树 `任务临时工作区/dubbo-tls-spike/utils`（基于 utils `83ca8f8`），是一次性代码，不合入；实施计划写完后删除。
@@ -948,3 +956,5 @@ if (!ssl.handshakeFuture().awaitUninterruptibly(3, SECONDS) || !ssl.handshakeFut
   - RSA 或加密私钥、中间 CA、吊销；
   - 长连接期间证书过期；
   - 每条连接重建 `SslContext` 的开销。
+
+- 2026-12-02 实施 Task 15 第 4 步：strict 冷启动后全链路通过，但 ai、ai-agent、message 每分钟各记十几次消费方“没有期望”的拒绝（`fleet_rpc_identity_decisions{reason="no_expectation",service="unknown"}`），原因是 Dubbo 取提供方元数据的引用没有过滤器链；permissive 冷启动时各消费方都命中本地元数据缓存，没有暴露。utils 2.1.4 修好后，清掉 ai 的元数据缓存再起，它经 RPC 取元数据（`MetadataServiceV2`）被放行、缓存重新生成，全链路与反向用例照常通过。
