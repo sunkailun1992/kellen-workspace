@@ -1,7 +1,7 @@
 # 服务间调用的服务身份与用户上下文校验（设计）
 
 - 日期：2026-12-01（新加坡时间）
-- 状态：维护者 2026-12-01 18:21 批准
+- 状态：维护者 2026-12-01 18:21 批准；12-02 09:07 批准第四轮修订（签发方改为 OpenBao，补本地化部署）
 - 规模：项目级，分三期实施，每期一份实施计划：
   - 第一期：服务身份与 Dubbo mTLS。
   - 第二期：内部 HTTP mTLS。
@@ -11,9 +11,12 @@
   - 维护者当日下午选“现在做 mTLS，带过渡补丁”，不等 Dubbo 3.3.8。
   - 维护者 16:50 定“不要简化，以国际主流方案完成”。初稿里偏离主流的地方都已改掉，见“修订记录”。
   - 维护者 17:14 指出不用 Dubbo 时灰度路由要重做，17:17 定“不要大规模改 Dubbo，否则以后 Dubbo 原生支持了升级麻烦”。所以保留 Dubbo，对它的定制只做薄适配，见“设计原则”。
-  - 维护者 18:21 定中间 CA 私钥：dev 先按密码加密放在 NAS 上，正式环境再上硬件密钥或云 KMS。与主流的差距见“已知边界”。
+  - 维护者 18:21 定中间 CA 私钥：dev 先按密码加密放在 NAS 上，正式环境再上硬件密钥或云 KMS。与主流的差距见“已知边界”。（21:21 起由下一条取代）
+  - 维护者 12-02 01:29 要求整个项目的升级都考虑完全本地化部署（自建机房、可能与公网隔离）的可能性。本设计的组件都能自建，见“以后上正式环境与本地化部署”。
+  - 维护者 12-02 09:07 批准第四轮修订，选 OpenBao；根私钥、恢复密钥与封印密钥的备份放 1Password 与一块平时不插的移动盘；“完全本地化部署”写进项目规则（kellen-workspace `AGENTS.md`、utils `AI_DESIGN_PATTERN_GUIDE.md`）。
+  - 维护者 21:21 定“直接把密钥放入密钥库”，理由是不然以后还要改：签发方改用专门的密钥库（Vault 这一路的接口），不再用 step-ca；中间 CA 私钥在库内生成、不导出；第三期的签名钥也放进库里，签名在库内完成。
 - 前情：utils 2.1.2 的设计与 `utils/docs/ai-coding/AUTH_SPEC.md` 都写明“Dubbo 调用的服务身份与用户上下文校验另起设计”，就是这一份。
-- 依据：多轮只读调研与一次实测，原文都读过或实跑过，见文末“主流依据”与“实测记录”。NIST SP 800-207、800-204A/B 与 Netflix 的文章没读到原文，不作依据。
+- 依据：多轮只读调研与一次实测，原文都读过或实跑过，见文末“主流依据”与“实测记录”。NIST SP 800-207、800-204A/B、800-57 与 Netflix 的文章没读到原文，不作依据。
 
 ## 背景
 
@@ -115,6 +118,7 @@ Dubbo 的“标签路由加强制标签”，与服务网格的“按请求头�
 5. 业务上下文只发给持有该用户有效事务令牌的调用方。
 6. 下游从签名令牌里取用户和租户，不再相信调用方自己填的参数和附件；提供方按方法做授权。
 7. Dubbo 原生支持到位后，补丁可以逐个删除，不需要迁移。
+8. 能完全本地化部署（含与公网隔离）：组件都能自建，不依赖公有云的托管服务；公有云托管只作可选项。
 
 非目标：
 
@@ -151,13 +155,39 @@ Dubbo 的“标签路由加强制标签”，与服务网格的“按请求头�
 | 换成 HTTP 服务客户端 | 与内部 HTTP 合成一套安全栈；服务之间的灰度路由要重做，Spring Cloud 的按提示路由选不到时会回落 |
 | 换成 gRPC | CNCF 标准；要写 protobuf，Nacos 发现与灰度路由要自己接，内部 HTTP 仍要另一套 |
 
-### 二、证书由谁签发（我定：step-ca，身份格式按 SPIFFE）
+### 二、签发方与密钥库（维护者 21:21 定用密钥库，12-02 批准 OpenBao；身份格式按 SPIFFE）
 
-| 签发方 | 在这个环境里的事实 | 结论 |
-|---|---|---|
-| SPIRE（CNCF 毕业项目） | 官方只支持 Linux 和 Windows，macOS 只算开发用，没有预编译包。对普通进程的身份证明只看系统用户、用户组和可执行文件路径，本机 9 个 JVM 分不出来 | 现在不用；以后服务进容器时接入，只换“身份来源”一层 |
-| step-ca（选定） | macOS、Linux 都有官方包与 Docker 镜像；默认 24 小时证书，按寿命 2/3 续期，续期与换钥续期都用当前证书做 mTLS；模板能写 URI SAN；缺省被动吊销 | 放在 NAS 的 Docker 里，作为本环境的在线 CA |
-| 离线 CA 脚本 | 证书只能长有效期、手工更换 | 不符合主流的短时效自动轮换，不用 |
+先排除两种：
+
+- SPIRE（CNCF 毕业项目）：官方只支持 Linux 和 Windows，macOS 只算开发用，没有预编译包。对普通进程的身份证明只看系统用户、用户组和可执行文件路径，本机 9 个 JVM 分不出来。现在不用；以后服务进容器时接入，把下面选定的密钥库当作它的上游 CA（SPIRE 的 Vault 上游插件写明兼容 OpenBao），只换“身份来源”一层。
+- 离线 CA 脚本：证书只能长有效期、手工更换，不符合主流的短时效自动轮换。
+
+在线签发方原定 step-ca。维护者问到专门的密钥中间件，补读 Vault 与 OpenBao 的原文后，三者并排如下（2026-12-01 读取，来源见“主流依据”）：
+
+| 问题 | step-ca | Vault | OpenBao |
+|---|---|---|---|
+| 许可与治理 | Apache-2.0，Smallstep 公司维护；最新正式版 v0.30.2（2026-03-23） | 1.15.0（2023-09）起 BUSL 1.1，许可方 IBM；最新 v2.2.2（2026-11-12） | MPL-2.0；在 Vault 改许可证之前分叉（1.14.8 之后）；Linux 基金会旗下 OpenSSF 的沙箱项目；最新 v2.7.3（2026-11-20） |
+| 主流项目怎么对接 | 只有 cert-manager 的一个外部签发器 | Consul、SPIRE、cert-manager 原生对接；Istio、Linkerd 的文档举它作生产级 CA | SPIRE 写明兼容；其他项目没提，接口与 Vault 相同 |
+| 中间 CA 私钥 | 文件，按密码加密；生产指南建议放 HSM 或 KMS | 在库内生成（`internal`）后取不回；v2.x 另有加密导出接口，要 root 或 sudo | 在库内生成，只能在生成时导出 |
+| 重启后怎么恢复 | 读密码文件 | 重启后封存；社区版要无人值守，得用云 KMS 或另一套 Vault（transit），HSM 只在企业版 | 重启后封存；开源版有 static 封印（2.4.0 起，密钥放文件或环境变量）、PKCS#11、云 KMS |
+| 服务只能拿到自己的身份 | 首次的一次性令牌写死 SAN，续期沿用；策略限不到 `/<服务名>` | 每次签发都过角色检查，角色能把 URI SAN 限成一个确定值；限不了“必须带、只带一个” | 同 Vault；另有 CEL 角色（2.3.1 起），文档没写 URI SAN 的写法 |
+| 续期 | 凭当前证书 mTLS 调 `/rekey`，一步 | 先凭当前证书登录（证书认证），再交 CSR 签发 | 同 Vault；2.4.0 起可用内联认证把登录并进同一请求 |
+| 证书过期以后 | 打开“过期后续期”，过期多久都能续 | 过期证书登录不了（读代码推断），要另配 AppRole 或重新登记 | 同 Vault |
+| 名字约束 | 支持 | 签中间 CA 时支持 DNS、IP、email、URI（1.19 起）；1.18.3 起签叶证书时校验 | 只认 DNS，URI 约束被忽略（issue #4104，未关闭） |
+| 吊销 | 被动；CRL 是实验功能 | 社区版有 CRL、delta CRL、OCSP 和自动清理 | 同 Vault |
+| Java 客户端 | 没有官方的 | Spring Vault 4.1.2（Spring Framework 7.0.11）：PKI 签发、证书认证、AppRole、令牌续期 | 用同一套 Spring Vault；官方没写对 OpenBao 的兼容，要实测 |
+| 非 Java 进程续期 | step CLI 守护进程 | Vault Agent：证书认证登录，`pkiCert` 模板到期前重取，内容变了执行命令 | OpenBao Agent，同上 |
+| 第三期的签名钥 | 不提供 | Transit：ECDSA P-256，`jws` 格式签名，缺省不可导出 | 同 Vault |
+| 存储 | 内置 Badger，单实例 | 推荐集成存储（Raft），强烈不建议单节点用于生产 | Raft 与 PostgreSQL 都可用于生产，新用户推荐 PostgreSQL；单节点 Raft 也不建议；2.7.0 删了文件存储 |
+
+结论：
+
+- 维护者 21:21 定用密钥库，不用 step-ca：主流项目对接最多的是 Vault 这一套接口；OWASP 要求密钥放在 HSM 或隔离的加密服务里；第三期的签名钥也能放进去，以后不用再搬。
+- 我定 OpenBao，维护者 12-02 批准：
+  - 开源许可，基金会治理，接口与 Vault 相同。
+  - 本环境没有云 KMS，也没有 HSM。Vault 社区版重启后要人工解封，或者另起一套 Vault 来解封；OpenBao 的 static 封印能无人值守重启。以后换 HSM 或云 KMS，只改封印配置，开源版就支持。
+  - 代价：名字约束只认 DNS；Spring Vault 没写对它的兼容，实施第一步先实测；static 封印的用法超出官方推荐，见“已知边界”。
+- 本设计只用 Vault 与 OpenBao 都有的接口：证书认证、AppRole、PKI 的 `sign`、Transit 的签名与读公钥。批准时改选 Vault，服务代码不变，但部署与可用性会变：社区版只能人工解封或接云 KMS（transit 解封要另一套 Vault，那一套同样要解封）。人工解封时，NAS 每次重启后，续期与签令牌都要等维护者解封，“留 8 小时余量”不再成立。
 
 ### 三、令牌服务放在哪里（我定：user 服务）
 
@@ -193,6 +223,7 @@ Dubbo 的“标签路由加强制标签”，与服务网格的“按请求头�
 
 - 信任域按环境取名，dev 是 `github-dev`，与 Nacos 命名空间同名。
 - 每个服务一个身份：`spiffe://github-dev/<服务名>`，服务名取 `spring.application.name`，不是 Dubbo 应用名 `github-dev-<服务名>`。稳定实例和灰度实例是同一个身份。
+- OpenBao 自己的服务器身份 `spiffe://github-dev/openbao`，见第 2 节。
 - 另有三个第二期才用到的身份：
   - `spiffe://github-dev/gateway`：网关；
   - `spiffe://github-dev/rag-engine`：检索引擎；
@@ -204,31 +235,49 @@ Dubbo 的“标签路由加强制标签”，与服务网格的“按请求头�
   - 密钥用途 `digitalSignature`，扩展用途同时含 `serverAuth` 和 `clientAuth`。
   - EC P-256。
 
-#### 2. 签发与续期：step-ca 与“身份来源”
+#### 2. 签发与续期：OpenBao 与“身份来源”
 
-- step-ca 跑在 NAS 的 Docker 里，用官方镜像，两级 CA（根与中间）：
-  - 根私钥离线保存，至少两份放在不同位置，不放进 CA 容器；中间 CA 签发服务证书。这是 step-ca 生产部署指南的建议。
-  - 中间 CA 私钥按密码加密，放在 CA 的持久卷上。生产部署指南建议放在线 HSM 或云 KMS，本环境两者都没有；维护者定 dev 先这样，正式环境再上硬件密钥或云 KMS。差距与代价见“已知边界”。
-  - 服务证书 24 小时（step-ca 缺省）。证书的 CN 取服务名：过期证书的续期令牌要求 `sub` 等于 CN。
-  - CA 的数据库用缺省的 Badger，单实例，放在持久卷上。Badger 不支持多实例，以后要多实例时改用 PostgreSQL。
-- 谁能拿到哪个身份，分三层管住：
-  - 首次登记：维护者用 JWK 签发配置给某个服务开一次性令牌，令牌里写死这个服务的 URI SAN 与 DNS SAN，并绑定服务生成的密钥。服务用令牌加 CSR 换到第一张证书，CSR 里的 SAN 必须与令牌一一对应。签发配置的私钥只在维护者手里。
-  - 续期：step-ca 续期时原样沿用旧证书的 SAN，身份在之后不能改。
-  - 兜底：step-ca 的签发策略只能把 URI SAN 限到信任域 `github-dev`，限不到 `/<服务名>` 这一段，而且续期时不再检查。所以在中间 CA 上加名字约束：URI 只能在 `github-dev` 下，DNS 只能在 `github-dev.internal` 下。名字约束续期时也会检查。
+- OpenBao 跑在 NAS 的 Docker 里，用官方镜像，单节点：
+  - 存储用 NAS 上已有的 PostgreSQL，单独建库和账号。OpenBao 文档把 PostgreSQL 与 Raft 都列为可用于生产，并向新用户推荐 PostgreSQL；单节点 Raft 两家文档都不建议；2.7.0 已删除文件存储。存储在 OpenBao 的加密屏障之外，被当作不可信，写进去的数据都先加密。以后要高可用，加 OpenBao 节点即可。
+  - 封印用 static：一把 32 字节的密钥，放在 NAS 上只给 OpenBao 容器读的文件里，重启后自动解封。官方只建议在已有可信来源（例如外部密钥管理器）时用它。本环境没有，这样用与维护者 18:21 定的“dev 先把中间 CA 私钥加密放在 NAS 上”是同一个信任层次，差距见“已知边界”。正式环境改用 HSM 或云 KMS，只改封印配置，再做一次封印迁移。
+  - 初始化给出的恢复密钥和根私钥一样离线保存两份（可按持有人用 PGP 加密）。root token 只用于初始设置，之后吊销，需要时再生成（Vault 生产加固指南；OpenBao 的令牌页同样要求）。维护者日常管理用 Keycloak 登录（OpenBao 的 OIDC 认证），只给管理需要的策略。
+  - 开文件审计，记下每次登录、签发和拒绝；审计日志里的敏感值记为加盐哈希。
+  - 每天备份一次（导出 OpenBao 在 PostgreSQL 里的库），放到 NAS 以外；封印密钥、恢复密钥与备份分开放。实施时做一次恢复演练。
+- 密钥仪式与管理操作（我定）：
+  - 由脚本完成，生成的秘密直接写进权限 0600 的文件，不在终端或会话里显示；脚本只输出指纹与结果。
+  - 要口令的步骤（根私钥的加密口令、用根私钥给中间 CA 签名）由维护者在自己的终端里输入。
+  - 维护者亲手做的：把根私钥、恢复密钥、封印密钥的副本放到两处彼此独立的离线位置：1Password 一份、平时不插的移动盘一份，根私钥的口令只存在 1Password（维护者 12-02 定）；在浏览器里用 Keycloak 登录 OpenBao。
+  - 每日备份放在 Mac 的外置盘上，与封印密钥分开。
+- 两级 CA：
+  - 根私钥在维护者的 Mac 上离线生成，至少两份放在不同位置，不进 OpenBao，只用来给中间 CA 签名。根离线或放在集群外，是 Istio、Linkerd 与 step-ca 生产指南的共同建议。
+  - 中间 CA 在 OpenBao 里用 `internal` 方式生成，私钥不出库；CSR 拿到离线根上签名，签好的证书导回 OpenBao。一个 PKI 挂载可以有多个签发者，换发中间 CA 时新旧并存。签名时加名字约束，见下。
+- 服务证书 24 小时。CN 取服务名：OpenBao 的证书认证用 CN 作身份，没有 CN 的证书登录不了（openbao/openbao#1687）。
+- OpenBao 自己的服务器证书也由中间 CA 签发，身份是 `spiffe://github-dev/openbao`，有效期 30 天。NAS 上给它配一个 OpenBao Agent，到期前续签，续好后让 OpenBao 重新加载。各服务按信任包和这个身份核对 OpenBao，与服务之间互相核对的方式相同。
+- 谁能拿到哪个身份：每个身份一套配置，每次签发都要过检查。
+  - PKI 角色 `<服务名>`：URI SAN 只允许 `spiffe://github-dev/<服务名>`；CN 与 DNS SAN 只允许服务名和 `<服务名>.github-dev.internal`；EC P-256；24 小时；同时可作服务端与客户端证书。签出的证书入库，便于审计和按序列号吊销；过期的自动清理。
+  - 两种登录方式，拿到的令牌都只带一条策略：只能调本服务角色的 `sign`（第三期 user 另加 Transit 的权限）。令牌寿命以分钟计，用完即吊销。
+    - 证书认证：只认本环境的根，URI SAN 必须是本服务的身份。日常续期走它。
+    - AppRole：首次登记和证书过期后用。
+  - 角色限不住“必须带 URI SAN、只带一个”，两家文档都没有这个字段。所以身份来源拿到新证书先核对，不符就不用；对端在握手后也核对（第 4 节）。
+  - 名字约束作纵深防御：离线根给中间 CA 签名时，DNS 限在 `github-dev.internal` 下，URI 限在 `github-dev` 下。OpenBao 签发时不认 URI 约束（openbao/openbao#4104），由验证方在校验证书链时检查。`github-dev` 是单标签名，RFC 5280 要求 URI 约束写完整域名，能否生效要实测；不生效就只加 DNS 约束，URI 的信任域由验证方核对。
+- 首次登记：维护者给服务生成一份 AppRole 凭据，连同信任包写进它的私有目录。服务启动时发现还没有证书，就在本地生成密钥，用 AppRole 登录，把 CSR 交给 `sign`，拿到第一张证书。
+  - dev：凭据不设到期、不限次数，留着在证书过期后重新取证（见下）。
+  - 正式环境：凭据只能用一次、时效很短，经响应包裹交付，登记完就失效；证书过期了就重新登记。
 - 续期由 utils 新增的“身份来源”组件在服务进程内完成：
-  - 每次续期都换新密钥：在本地生成新密钥，用当前证书做 mTLS 认证，调 step-ca 的换钥续期接口（`/rekey`），提交新密钥的 CSR。step-ca 普通续期（`/renew`）沿用旧公钥，达不到定期换钥。
   - 时机照 step CLI：寿命过 2/3 时续期，加寿命 1/20 以内的随机抖动。失败按分钟重试，每次失败都告警。
+  - 每次续期：在本地生成新密钥；用当前证书做 mTLS，经证书认证登录；把新密钥的 CSR 交给 `sign`，拿到新证书链。私钥只在服务本机产生，每次都换新的。不用 `issue`：它在 OpenBao 那边生成私钥再传回来。工作负载自己生成私钥、只交 CSR，Istio 与 Linkerd 都这样做。
   - 新证书和私钥先写临时文件、再原子改名，然后通知订阅方。
-  - 被吊销的证书不能续期，证书本身到期才失效：step-ca 的被动吊销靠短时效证书加拒绝续期，吊销最长 24 小时后生效，不用 CRL/OCSP。
+  - 客户端用 Spring Vault：`VaultPkiOperations.signCertificateRequest`、`ClientCertificateAuthentication`、`AppRoleAuthentication`，不手写 HTTP。Spring Vault 4.1 的 `CertificateContainer` 不用：我们要本地生成密钥、原子落盘、通知订阅方，还要能换成 SPIRE，这些由身份来源自己做。
+  - Spring Vault 没写对 OpenBao 的兼容。实施第一步先对真实的 OpenBao 跑通登录和签发；不通就停下，由维护者在“改用 Vault”和“身份来源直接调这几个接口”之间选。
+- 吊销是被动的：要吊销某个身份，就停用它的证书认证和 AppRole，不再给它签发；已签的证书最长 24 小时后失效，必要时再按序列号吊销。各服务不查 CRL 或 OCSP；OpenBao 开源版两样都有，以后要主动吊销时再接。
 - 服务停机期间证书过期：
-  - step-ca 的“过期后续期”开关一旦打开，过期多久都能续，直到被吊销；官方建议只用在会间歇断网的设备上，并尽量缩小范围。
-  - dev 的 Mac 会休眠、服务会停一夜，所以单独建一个只给 dev 用的签发配置，只在它上面打开这个开关。正式环境的签发配置保持关闭，过期了就重新登记。
-  - 换钥续期只走 mTLS，过期证书用不了。照 step CLI 的做法：先用续期令牌（用旧私钥签名、头部带证书链的一次性 JWT）调普通续期接口拿到新证书，紧接着用新证书做一次换钥续期。
-  - 代价：私钥被盗时，过期的证书也能续上。退役的服务身份必须吊销。
+  - 证书认证用不了过期的证书（Vault 的登录代码用 Go 的 `x509.Verify`，没有另设时间）。
+  - dev 的 Mac 会休眠，服务会停几天。所以 dev 的服务用私有目录里的 AppRole 凭据登录，取一张新证书，之后照常续期。
+  - 代价：私有目录被盗时，凭这份凭据能为该身份取证，直到维护者作废它。退役的身份要作废凭据、停用角色。正式环境不留长期凭据。
 - 身份来源对外是一个小接口，提供：
   - 当前证书链、私钥、信任包，以及“证书已更换”的订阅；
   - 动态的密钥管理器与信任管理器，每次握手时取当前证书，供第二期的 HTTP 客户端使用。
-  实现目前只有 step-ca 一种；以后接 SPIRE 时，再加一个 Workload API 的实现。
+  实现目前只有 OpenBao 一种；以后接 SPIRE 时，再加一个 Workload API 的实现。
 - 文件位置：
 
   ```
@@ -236,14 +285,15 @@ Dubbo 的“标签路由加强制标签”，与服务网格的“按请求头�
     bundle.pem                    信任包（根证书）
     <服务名>/cert.pem              当前证书链（叶子加中间）
     <服务名>/key.pem               当前私钥
+    <服务名>/approle.json          AppRole 凭据（只在 dev）
   ```
 
   - 目录 0700，文件 0600，不进 Git 和 Nacos。
-  - 私有目录、step-ca 地址、信任包指纹都是每台机器不同的值。它们按工作区现有的服务环境变量机制给出：kellen-workspace 的 `scripts/service_runtime_environment.py` 加键，`docs/service-environment.md` 同步说明。维护者要重新生成一次 IDEA 的环境文件。
+  - 私有目录、OpenBao 地址、信任包指纹都是每台机器不同的值。它们按工作区现有的服务环境变量机制给出：kellen-workspace 的 `scripts/service_runtime_environment.py` 加键，`docs/service-environment.md` 同步说明。维护者要重新生成一次 IDEA 的环境文件。
 - 启动时检查，任何一项不满足就启动失败并说明原因：
-  - 文件存在，私钥与证书匹配；
-  - 证书能链到信任包；
-  - 没有过期；在 dev 签发配置上过期了，就按上面的做法续上，续不上就启动失败；
+  - 证书缺失或已过期：私有目录里有 AppRole 凭据就用它取一张新证书，没有凭据或取不到就启动失败；
+  - 私钥与证书匹配；
+  - 证书能链到信任包，信任包的指纹与配置一致；
   - 恰好一个 URI SAN，且等于本服务的身份。
 - 指标：证书剩余寿命、续期次数与失败次数。剩余不足 1/3 而续期仍在失败时告警。
 
@@ -331,7 +381,7 @@ fleet:
   - Spring 文档没有保证出站 HTTP 客户端会跟着证书包重载。所以出站客户端的 TLS 上下文都用身份来源的动态密钥管理器与信任管理器构建：每次握手取当前证书，新连接自动用上新证书。java-spiffe 也是这个做法。
   - 网关：转发到各服务的 HTTP 客户端照上面构建。浏览器入口不变。
   - rag → 检索引擎：JDK 客户端照上面构建。
-  - Prometheus：抓取配置加客户端证书。它的证书由 step CLI 的续期守护进程续期，续期后用守护进程的 `--exec` 或 `--signal` 通知它重新加载；它是否每次连接都重读证书文件，实施时核实。
+  - Prometheus：抓取配置加客户端证书。它的证书由 NAS 上的 OpenBao Agent 签发和续签：Agent 的 `pkiCert` 模板让 OpenBao 生成私钥交给 Agent 写盘，OpenBao 不保存；续好后由 Agent 执行命令通知它重新加载。它是否每次连接都重读证书文件，实施时核实。
 - 服务之间的 HTTP 调用改用 utils 新增的内部 HTTP 客户端：
   - 经 Nacos 服务发现选实例。现在只有网关用服务发现；服务之间的 HTTP 没有，ai → ai-agent 是借道网关的浏览器入口实现灰度的。
   - 灰度照网关现有的做法：请求带有效灰度授权时，把目标服务名换成 `<服务>-canary-<标签>`；选不到实例就失败，不回落稳定实例（从来不查稳定服务名）。
@@ -341,7 +391,7 @@ fleet:
   - ai 用内部 HTTP 客户端直接调 ai-agent，不再经网关。
   - 灰度授权照旧由 ai 重签给 ai-agent，只是不再绕回网关。
   - ai-agent 在 Nacos AI Registry 里登记的 AgentCard 地址不变，仍是网关的公开地址，供外部客户端使用。
-- 检索引擎（Python，NAS）：开启 TLS，按同样的模式要求客户端证书；它自己的证书由 step-ca 签发，用 step CLI 的续期守护进程续期，续期后同样经 `--exec` 或 `--signal` 让引擎重新加载证书。
+- 检索引擎（Python，NAS）：开启 TLS，按同样的模式要求客户端证书；它的证书同样由 NAS 上的 OpenBao Agent 签发和续签，续好后让引擎重新加载。
 - 策略表加 HTTP 部分：
 
   ```yaml
@@ -360,7 +410,7 @@ fleet:
 - 开发调试：
   - 再签发一个开发工具身份 `spiffe://github-dev/dev-tools`，只在 dev 的白名单里出现。
   - 本机直接调服务端口（curl、全链路验证脚本）时用它。
-  - 脚本运行前先续期它的证书，做法同服务：没过期就换钥续期，过期了先续期再换钥。
+  - 脚本运行前先取一张新证书：本地生成密钥，用私有目录里的 AppRole 凭据登录，把 CSR 交给 `sign`。
 - 原有的应用层认证（访问令牌、运维令牌、客户端凭证令牌）全部保留，mTLS 是在它们之下多加的一层。
 - 模式：
 
@@ -427,10 +477,13 @@ fleet:
   - 不发布 RFC 8414 元数据：它要求签发方是能用 DNS 解析的 https 地址，再从它推出元数据地址；本环境的实例地址是动态的，没有内部 DNS。各服务改经服务发现找到公钥集合，与 Istio 的 `RequestAuthentication` 直接配置 `jwksUri` 是同一类做法。
   - 令牌的 `iss` 是 `spiffe://github-dev/user`，验证方按配置的期望值核对。
 - 签名钥：
-  - EC P-256，存在 user 的库里。私钥用一把来自 user 进程环境变量的主密钥加密（AES-GCM），做法同 ai 服务的存储凭据。
-  - 自动轮换照 OIDC Core 第 10.1.1 节：新钥先发布进公钥集合，过一段时间才开始用它签名；旧钥停用后再保留一个令牌寿命，然后移除。周期与重叠时长由实施者定。
-  - 多个 user 实例（稳定与灰度）共用库里的同一组钥。
-  - JWS 里的 ES256 签名是 64 字节的 R‖S（RFC 7518 第 3.4 节），而 JDK 的 `SHA256withECDSA` 输出 DER。所以签发和验证都用 JOSE 库（Spring Security 的 JWT 支持用的是 Nimbus JOSE+JWT），不手写。
+  - 放在 OpenBao 的 Transit 引擎里，类型 `ecdsa-p256`，不开导出（缺省就不可导出，开了关不掉）。user 调 Transit 的 `sign`：输入是 JWS 的签名输入，哈希用 SHA-256，`marshaling_algorithm=jws` 直接得到 JWS 要的签名格式，并用 `key_version` 指定哪一版。私钥不出库。
+  - 公钥集合由 Transit 各版本的公钥生成，`kid` 取钥名加版本号。
+  - user 用自己的服务证书经证书认证登录 OpenBao，策略只允许签名和读公钥。令牌到期前续期；证书更换后用新证书重新登录。
+  - 自动轮换照 OIDC Core 第 10.1.1 节：Transit 新建一个版本，先发布进公钥集合，过一段时间才开始用它签名；旧版本停用后再保留一个令牌寿命，然后从公钥集合移除。周期与重叠时长由实施者定。
+  - 多个 user 实例（稳定与灰度）共用同一把 Transit 密钥。
+  - 每签一张令牌都要调一次 OpenBao，多一个网络来回，dev 里的耗时实施时实测。OpenBao 不可用时签不出新令牌，外部请求失败并告警。SPIRE 的 `hashicorp_vault` 密钥管理插件也把签名钥放在 Transit 里。
+  - JWS 里的 ES256 签名是 64 字节的 R‖S（RFC 7518 第 3.4 节），而 JDK 的 `SHA256withECDSA` 输出 DER。所以令牌的组装和验证都用 JOSE 库（Spring Security 的 JWT 支持用的是 Nimbus JOSE+JWT），签名这一步交给 Transit，不手写。
 
 #### 2. 令牌格式
 
@@ -514,7 +567,7 @@ fleet:
 | 仓库 | 改动 |
 |---|---|
 | utils | 三期的全部组件，含第二期的内部 HTTP 客户端；`AUTH_SPEC.md`、`RPC_API_CODING_SPEC.md` 更新 |
-| user | 令牌端点、公钥集合、签名钥的存储与轮换；业务上下文接口改为凭事务令牌取；`getUserById` 的租户必须等于令牌里的租户，平台超级管理员除外；调用方登记表 |
+| user | 令牌端点、公钥集合、签名钥的轮换（钥在 OpenBao 的 Transit 里）；业务上下文接口改为凭事务令牌取；`getUserById` 的租户必须等于令牌里的租户，平台超级管理员除外；调用方登记表 |
 | ai | 第二期：调 ai-agent 改为内部 HTTP 客户端直连；第三期：`AiRequestIdentity` 带上并绑定事务令牌，调 ai-agent 时带 `Txn-Token` 头；`SECURITY_CODING_SPEC.md` 第 19 行“服务身份签名”的过时写法改掉 |
 | ai-agent | `AgentRequestIdentity` 带上并绑定事务令牌，核对它与访问令牌属于同一用户；`DubboMemoryAgentClient` 去掉手工写租户附件 |
 | ai-memory | `caller` 不再取请求体：发起方取事务令牌的 `req_wl`，直接调用方取 mTLS 身份，两个都记，新增一列（Flyway 迁移）；请求里的用户、租户必须等于验证过的值 |
@@ -540,6 +593,7 @@ fleet:
   - 身份与白名单的判定次数，按链路、接口、结果（放行、拒绝、本该拒绝）、原因分；
   - 证书剩余寿命、续期次数与失败次数；
   - 事务令牌的签发、验证通过、拒绝次数；
+  - Transit 签名的次数、失败次数与耗时；
   - 签名钥轮换事件。
 - 日志：拒绝时记链路、接口、调用方身份、原因、`txn`。不记令牌、私钥和证书内容。
 - 调用方看到的错误：
@@ -549,9 +603,9 @@ fleet:
 ### 发布与回滚
 
 - 第一期：
-  1. 在 NAS 部署 step-ca，改编排前先备份。
+  1. 在 NAS 部署 OpenBao：建库、static 封印、初始化、离线根签中间 CA、角色与策略、审计与备份。改编排前先备份。
   2. utils 发版（不兼容的配置变化，版本按 `VERSIONING_SPEC.md` 评估），kellen-workspace 加环境变量键，共享配置加策略表，模式先 `off`。
-  3. 给 8 个服务登记首张证书，各服务升级，重新生成 IDEA 环境文件。
+  3. 给 8 个服务生成 AppRole 凭据、登记首张证书，各服务升级，重新生成 IDEA 环境文件。
   4. 模式改 `permissive`，重启，跑全链路验证并看指标。
   5. 模式改 `strict`，重启，再跑一遍，外加反向用例。
   6. 观察一个完整的证书续期周期（24 小时），确认两端都换上了新证书。
@@ -561,7 +615,7 @@ fleet:
   2. user、ai、ai-agent、ai-memory、rag 改代码，其余只升级。
   3. 用户上下文开关依次切。
   4. 从策略表删掉旧的 `resolve`，下一次发版从代码里删除。
-- 回滚：把对应的模式改回上一档并重启；或者各服务退回上一版本。证书、钥与 step-ca 留着不影响旧版本。
+- 回滚：把对应的模式改回上一档并重启；或者各服务退回上一版本。证书、钥与 OpenBao 留着不影响旧版本。
 
 ### Dubbo 原生支持之后
 
@@ -574,6 +628,40 @@ fleet:
 
 调用方白名单和事务令牌的过滤器保留：Dubbo 原生的按身份授权只随 Istio 提供。
 
+### 以后上正式环境与本地化部署
+
+维护者 12-02 问正式环境用什么密钥库，并要求整个项目的升级都考虑完全本地化部署（自建机房，可能与公网隔离）。按调研过的主流项目、OpenBao 文档与 OWASP，走向如下，都不用改服务代码：
+
+| 方面 | dev（本设计） | 正式环境：公有云 | 正式环境：本地化部署 |
+|---|---|---|---|
+| 密钥库 | OpenBao 单节点 | OpenBao 集群，Raft 或 PostgreSQL 高可用；Vault 文档给的生产基线是 5 个节点 | 同左 |
+| 解封 | static 封印，密钥在 NAS 的文件里 | 用所在云的 KMS（OpenBao 支持 AWS、Azure、GCP、OCI、阿里云） | 用机房的 HSM（PKCS#11，开源版可用）。没有 HSM 时只能二选一：多人各持一份解封密钥，重启后人工解封；或像 dev 一样用 static 封印，代价同 dev |
+| 根 CA | 离线保存两份 | 离线，或放进 HSM | 同左 |
+| 工作负载身份 | 身份来源直接找 OpenBao 签发 | 服务进容器后加 SPIRE，OpenBao 作它的上游 CA（SPIRE 的 Vault 上游插件写明兼容 OpenBao），只换身份来源一层 | 同左；SPIRE 的节点证明有 5 种不依赖公有云：`join_token`、`x509pop`、`tpm_devid`、`k8s_psat`、`sshpop` |
+| 镜像与插件 | 从公网拉取 | 从公网或云上的镜像仓库拉取 | 放进内网镜像仓库。2.7.0 起云 KMS 与 PKCS#11 封印是外部插件，可写 OCI 镜像自动下载，也可把插件文件放进插件目录；不能上网时用后一种（文档没写离线做法，这是推断） |
+| 时间 | 本机时钟 | 云上的时间服务 | 内网 NTP；证书有效期靠时钟判断 |
+| 信任域 | `github-dev` | 每个环境一个 | 每个部署一个信任域、一套根，彼此不互信 |
+| 备份与审计 | 每日导出到 Mac 的外置盘；文件审计 | 快照异地保存；审计日志集中保存、防篡改（OWASP） | 同左，异地指机房以外的介质 |
+
+每个环境要放什么：
+
+| 东西 | 放在哪里 | 是不是机密 | 怎么到位 |
+|---|---|---|---|
+| 中间 CA 私钥、第三期的签名钥 | 只在 OpenBao 里，不出库 | 是 | 在库内生成 |
+| 根私钥 | 离线介质或 HSM | 是 | 部署时做一次密钥仪式 |
+| 封印密钥或解封份额 | HSM、云 KMS，或按封印方式由持有人保管 | 是 | 部署时一次 |
+| 信任包（根证书） | 每个服务的私有目录 | 不是 | 随部署分发 |
+| 每个服务自己的私钥与证书 | 服务本机 | 是 | 服务自己生成，24 小时自动换，不用人放 |
+| 服务的初始凭据 | 见下 | 是 | 见下 |
+
+- 服务的初始凭据就是业界说的“第一个秘密”。有三种交付方式：
+  - 平台证明身份，什么都不用放：服务跑在 Kubernetes 上时，OpenBao 的 Kubernetes 认证凭 Pod 自带的服务账号令牌登录，由 OpenBao 向 Kubernetes 核对；或者由 SPIRE 证明节点与工作负载。
+  - 发布流水线交付：Vault 官方推荐的 AppRole 做法是由可信的编排方取一个响应包裹的 `secret_id` 转交，应用自己拆开。包裹令牌只能拆一次、有时效，被人抢先拆开时应用会拆不开、能发现异常；`role_id` 走另一条渠道。
+  - 人工交付：只用于 dev，即本设计的长期 AppRole 凭据。
+- 所以正式环境与本地化部署都不需要给每个服务手工放密钥：机密只在 OpenBao 和离线介质里，服务的私钥自己生成，初始凭据由平台或流水线解决。
+- 另一条路：正式环境只在一家公有云上、又不想自己运维密钥库时，用那家的托管服务，例如 AWS KMS 加 AWS Private CA，或 Google Cloud KMS 加 Certificate Authority Service。SPIRE 与 cert-manager 都能对接这两家的私有 CA。代价是绑定那家云，本地化部署用不了，身份来源还要为它另写一个实现。
+- 需要厂商支持或合规认证时，可以换成 Vault 企业版：接口相同；PKCS#11 封印、封印高可用这些功能，在 Vault 里只有企业版才有。
+
 ## 测试
 
 第一期：
@@ -582,9 +670,10 @@ fleet:
    - 到 2/3 寿命（加抖动）续期；每次续期后私钥都是新的，证书的 SAN 不变；
    - 续期失败按分钟重试并告警；
    - 原子替换文件；
-   - 过期后续期：dev 签发配置上先续期再换钥，成功；正式环境的签发配置上被拒；
-   - 被吊销后续期失败。
-   测试里用本地起的 step-ca 或它的测试替身，由实施者定。
+   - 新证书不是恰好一个 URI SAN、或身份不符时不用它，并告警；
+   - 证书过期：dev 用 AppRole 凭据取到新证书；没有凭据时启动失败；
+   - 身份被停用后续期失败并告警。
+   单元测试用测试替身；另用 Testcontainers 起真实的 OpenBao 跑登录与签发，做法同现有的 Keycloak 端到端测试（本机没有 Docker 时只在 CI 跑）。
 2. 证书提供器：三种模式下返回的策略；模式不是 `off` 时绝不返回空。
 3. 真实 Triple 加 TLS 的集成测试：
    - 调用方 A 的调用，提供方看到的身份是 A；换成 B 就是 B；并发时不串。
@@ -596,15 +685,17 @@ fleet:
    - 框架自带接口在严格模式下可用，应用级服务发现正常。
    - 提供方与消费方各自换证书后，新连接用上新证书，服务不重启。
    - 白名单改动不重启即生效。
-4. 启动检查：证书缺失、过期且不能续期、身份不符、私钥不匹配，各自启动失败并给出原因。
+4. 启动检查：证书缺失、过期且取不到新证书、身份不符、私钥不匹配，各自启动失败并给出原因。
 5. 三处补丁的守护测试，见第一期第 5 节。
 6. 统一重试、灰度路由在 TLS 下的现有用例照常通过。
 7. 本机运行验证：`strict` 下全链路 36 项通过；用明文客户端直连各服务的 Dubbo 端口被拒；跨过一次证书续期后照常通过。
-8. 签发控制，对 NAS 上的 step-ca 实跑一次，记进运行验证：
-   - CSR 的 SAN 与一次性令牌不一致，签发被拒；同一个令牌用第二次被拒；
-   - CSR 不带 SAN 时，签出证书的 SAN 只能是令牌里的那些；
-   - 名字约束之外的 URI 或 DNS 签不出来；
-   - 吊销后续期被拒。
+8. 签发控制，对 NAS 上的 OpenBao 实跑一次，记进运行验证：
+   - Spring Vault 的证书认证、AppRole 登录与 `sign` 都能用；
+   - 用 A 的令牌签 B 的角色被拒；CSR 里带别的服务的 URI SAN、CN 或 DNS SAN 被拒；
+   - 过期证书做证书认证被拒；
+   - 停用某个身份的证书认证与 AppRole 后，它续不上；
+   - OpenBao 重启后自动解封，续期照常；
+   - 名字约束：JDK 校验带约束的证书链通过；单标签 URI 约束的实测结论记下来。
 
 第二期：
 
@@ -647,14 +738,17 @@ fleet:
 - 不设连接最长寿命：模式收紧只对新连接生效，已有连接要等断开或重启。主流的 gRPC 与 Envoy 也把它列为可选项，缺省不开。
 - 事务令牌是不记名凭据，有效期内（5 分钟）可以被信任域内拿到它的服务重放。草案自己也这样说明。
 - Txn-Token 还是草案，本设计与它的 3 处不一致已经列出。
-- step-ca 跑在 NAS 上：NAS 长时间不可达时，证书续不上，到期后服务之间的调用会失败。续期从寿命 2/3 开始，留有 8 小时余量，并会告警。
-- 中间 CA 私钥（与主流有差距，维护者 18:21 定 dev 先这样，正式环境再上硬件密钥或云 KMS）：
-  - step-ca 生产部署指南建议放在线 HSM 或云 KMS。本环境两者都没有，只能按密码加密放在 NAS 的持久卷上。
-  - CA 要能无人值守重启，密码也得放在 NAS 上（具体按官方镜像的用法核实），所以加密主要防的是备份外泄。
-  - 代价：同时拿到私钥文件和密码的人，能签出 `github-dev` 下的任意身份。
-  - 要补上，得加硬件密钥或云 KMS，需另做调研。
-- dev 签发配置开着“过期后续期”：私钥被盗时，过期证书也能续上，直到被吊销。退役的服务身份必须吊销。
-- 吊销是被动的：吊销后续期被拒，但证书在剩余寿命内仍然有效，最长 24 小时。不提供 CRL 或 OCSP；step-ca 文档认为内部 PKI 用被动吊销合适。
+- OpenBao 跑在 NAS 上，单节点：NAS 长时间不可达时，证书续不上，到期后服务之间的调用会失败；第三期起还签不出新的事务令牌。续期从寿命 2/3 开始，留有 8 小时余量，并会告警。
+- static 封印（与主流有差距；沿用维护者 18:21 定的“dev 先放在 NAS 上，正式环境再上硬件密钥或云 KMS”）：
+  - 官方只建议在已有可信来源（例如外部密钥管理器）时用 static 封印。本环境没有，封印密钥只能放在 NAS 的文件里。
+  - 代价：同时拿到 NAS 上的封印密钥和 OpenBao 存储的人，能解开整个库，签出 `github-dev` 下的任意身份，也能用第三期的签名钥。
+  - 要补上，得加 HSM 或云 KMS。OpenBao 开源版支持这两种，换的时候改封印配置并做一次迁移。
+- dev 留着长期有效的 AppRole 凭据：私有目录被盗时，凭它能为该身份取证，直到维护者作废。退役的身份要作废凭据、停用角色。
+- 吊销是被动的：停用之后不再签发，但已签的证书在剩余寿命内仍然有效，最长 24 小时。各服务不查 CRL 或 OCSP。
+- OpenBao 的角色限不住“必须带 URI SAN、只带一个”，由身份来源和验证方核对；它签发时也不认 URI 名字约束（openbao/openbao#4104）。
+- 第二期 NAS 上的 Prometheus 与检索引擎，私钥由 OpenBao 生成后交给 Agent 写盘（`pkiCert` 的做法），OpenBao 不保存；这与 Java 服务在本机生成私钥不同。
+- 第三期每签一张令牌都要调一次 OpenBao，多一个网络来回。
+- 本地化部署的机房没有 HSM 时，解封只能人工（多人各持一份，重启后要人到场），或者用 static 封印（代价同 dev）。
 - HTTP 的宽松模式不收明文，与 Istio 不同，切换时调用方要同时改用 HTTPS（见第二期）。
 - 中间件连接仍是明文，不在本设计内。
 
@@ -666,10 +760,13 @@ fleet:
 - 补丁 1 的设置点放在启动流程的哪一步，才能保证早于任何 Netty `SslContext` 的加载。
 - `CertProvider` 怎么在 Dubbo 启动之前拿到身份来源；`off` 模式下怎么确保内置实现不接管。
 - 补丁 3 重建 `SslContext` 的具体做法。
-- step-ca 的接口细节。官网没有 HTTP 接口参考，按源码定：
-  - 已读到：`/rekey` 的请求体是 `{"csr": "<PEM>"}`；`/renew` 用 TLS 对端证书或续期令牌认证；成功都回 201 和 `SignResponse`。
-  - 没读到：`SignResponse` 的 JSON 键名，续期令牌各声明的确切要求。
-- 实施前还要先读的 step-ca 文档：官方镜像的用法（初始化、密码文件、持久卷），中间 CA 名字约束的写法（模板页对应小节），签发策略里 URI 规则的键名。
+- OpenBao 的部署细节：镜像版本（取实施时的最新稳定版并锁定摘要）、PostgreSQL 存储的建库与连接参数、static 封印密钥的生成与注入、审计的写法、备份与恢复演练。
+- OpenBao 首次启动时它自己的服务器证书怎么引导（那时中间 CA 还没有）；它的 Agent 用什么方式登录、在寿命多少时续签（OpenBao 的页面没写比例，Vault 是 90%）。
+- 挂载路径、角色与策略的具体参数：CN 怎么校验、令牌寿命与使用次数。
+- 离线根用什么工具（openssl 或 step CLI），根与中间 CA 的有效期；单标签的 URI 名字约束能否写出、JDK 是否校验。
+- Spring Vault 的版本跟随项目的 Spring Cloud 版本管理；证书更换后客户端怎么用上新证书（文档没写热重载）。
+- 维护者登录 OpenBao 的 OIDC 配置（Keycloak 客户端与管理策略）。
+- Transit：`rotate` 是否适用于 `ecdsa-p256`，文档有歧义；不适用就每次轮换新建一把钥，`kid` 用钥名。各版本公钥从哪个接口读、是否要求可导出，实施时实测。
 - Spring Boot 文档里没读到、实施时核实的：`server.ssl.client-auth` 与管理端口 SSL 的写法；证书包重载静默期 `spring.ssl.bundle.watch.file.quiet-period` 的取值；信任包文件是否也被监视。
 - 签名钥的轮换周期与重叠时长。
 - 附件 `txn-token` 的大小与 Triple 头部上限的余量。
@@ -689,13 +786,13 @@ fleet:
 | [SPIFFE X.509-SVID](https://github.com/spiffe/spiffe/blob/main/standards/X509-SVID.md)、[SPIFFE 概念](https://spiffe.io/docs/latest/spiffe-about/spiffe-concepts/) | 身份放在证书的 URI SAN 里，恰好一个；能用 X.509 就用 | 身份与证书格式 |
 | [SPIRE 支持的系统](https://github.com/spiffe/spire/blob/v1.16.0/doc/supported_operating_systems.md)、[unix 工作负载证明](https://github.com/spiffe/spire/blob/v1.16.0/doc/plugin_agent_workloadattestor_unix.md) | 官方支持 Linux 与 Windows，macOS 仅开发用；选择器是用户、组、可执行文件路径与摘要 | 现在不用 SPIRE 的原因 |
 | [step-ca 续期](https://smallstep.com/docs/step-ca/renewal/)、[`step ca renew`](https://smallstep.com/docs/step-cli/reference/ca/renew/) | 默认 24 小时证书；守护进程在寿命 2/3 前续期，加寿命 1/20 以内的随机抖动，CA 不可达时每分钟重试；默认用当前证书做 mTLS；短时效证书带来定期换钥与被动吊销 | 续期时机与重试 |
-| step-ca 源码 v0.30.2：[`api/renew.go`](https://github.com/smallstep/certificates/blob/v0.30.2/api/renew.go)、[`api/rekey.go`](https://github.com/smallstep/certificates/blob/v0.30.2/api/rekey.go)、[`authority/tls.go`](https://github.com/smallstep/certificates/blob/v0.30.2/authority/tls.go) | `/renew` 用 TLS 对端证书或续期令牌认证，沿用旧公钥；`/rekey` 只走 mTLS，提交新密钥的 CSR；续期原样复制旧证书的 SAN，只复检中间 CA 的名字约束，不复检签发策略 | 每次续期换钥；身份续期后不能改；名字约束兜底 |
-| [step-ca 配置](https://smallstep.com/docs/step-ca/configuration/)、[`DefaultAuthorizeRenew`](https://github.com/smallstep/certificates/blob/v0.30.2/authority/provisioner/controller.go)（v0.30.2） | “过期后续期”是签发配置级开关，缺省关闭，配置页标为有安全风险；打开后过期多久都能续，直到被吊销；续期页建议只用于间歇联网的设备、尽量缩小范围 | 只在单独的 dev 签发配置上打开 |
-| [step-ca 吊销](https://smallstep.com/docs/step-ca/revocation/) | 缺省被动吊销：吊销后续期被拒，证书在剩余有效期内仍有效；被动吊销适合内部 PKI | 吊销最长 24 小时生效 |
-| [签发配置](https://smallstep.com/docs/step-ca/provisioners/)、[`step ca token`](https://smallstep.com/docs/step-cli/reference/ca/token/)、[签发校验](https://github.com/smallstep/certificates/blob/master/authority/provisioner/sign_options.go)与[续期令牌](https://github.com/smallstep/certificates/blob/master/authority/authorize.go)源码（master） | JWK 一次性令牌里的 `sans` 是被授权的 SAN，CSR 必须与之一一对应，可用 `cnf` 把令牌绑到密钥；续期令牌头部带证书链、由证书私钥签名、`sub` 等于 CN、一次性 | 首次登记；过期证书的续期 |
-| [step-ca 签发策略](https://smallstep.com/docs/step-ca/policies/) | URI 规则只按域名标签匹配，scheme 与路径不参与 | 策略管不到 `/<服务名>`，靠令牌与名字约束 |
-| [step-ca 生产部署](https://smallstep.com/docs/step-ca/certificate-authority-server-production/) | 根钥离线、至少两份放在不同位置；中间钥建议放在线 HSM 或云 KMS；缺省的 Badger 数据库不支持多实例 | CA 部署；中间钥的差距列在“已知边界” |
-| [模板](https://smallstep.com/docs/step-ca/templates/)、[step-ca 发布](https://github.com/smallstep/certificates/releases/tag/v0.30.2) | 模板可写 URI SAN；macOS 与 Linux 都有官方包与镜像 | 签发方选型 |
+| step-ca 源码 v0.30.2：[`api/renew.go`](https://github.com/smallstep/certificates/blob/v0.30.2/api/renew.go)、[`api/rekey.go`](https://github.com/smallstep/certificates/blob/v0.30.2/api/rekey.go)、[`authority/tls.go`](https://github.com/smallstep/certificates/blob/v0.30.2/authority/tls.go) | `/renew` 用 TLS 对端证书或续期令牌认证，沿用旧公钥；`/rekey` 只走 mTLS，提交新密钥的 CSR；续期原样复制旧证书的 SAN，只复检中间 CA 的名字约束，不复检签发策略 | 签发方比较（未选） |
+| [step-ca 配置](https://smallstep.com/docs/step-ca/configuration/)、[`DefaultAuthorizeRenew`](https://github.com/smallstep/certificates/blob/v0.30.2/authority/provisioner/controller.go)（v0.30.2） | “过期后续期”是签发配置级开关，缺省关闭，配置页标为有安全风险；打开后过期多久都能续，直到被吊销；续期页建议只用于间歇联网的设备、尽量缩小范围 | 签发方比较（未选） |
+| [step-ca 吊销](https://smallstep.com/docs/step-ca/revocation/) | 缺省被动吊销：吊销后续期被拒，证书在剩余有效期内仍有效；被动吊销适合内部 PKI | 签发方比较（未选） |
+| [签发配置](https://smallstep.com/docs/step-ca/provisioners/)、[`step ca token`](https://smallstep.com/docs/step-cli/reference/ca/token/)、[签发校验](https://github.com/smallstep/certificates/blob/master/authority/provisioner/sign_options.go)与[续期令牌](https://github.com/smallstep/certificates/blob/master/authority/authorize.go)源码（master） | JWK 一次性令牌里的 `sans` 是被授权的 SAN，CSR 必须与之一一对应，可用 `cnf` 把令牌绑到密钥；续期令牌头部带证书链、由证书私钥签名、`sub` 等于 CN、一次性 | 签发方比较（未选） |
+| [step-ca 签发策略](https://smallstep.com/docs/step-ca/policies/) | URI 规则只按域名标签匹配，scheme 与路径不参与 | 签发方比较（未选） |
+| [step-ca 生产部署](https://smallstep.com/docs/step-ca/certificate-authority-server-production/) | 根钥离线、至少两份放在不同位置；中间钥建议放在线 HSM 或云 KMS；缺省的 Badger 数据库不支持多实例 | 根离线、至少两份；签发方比较 |
+| [模板](https://smallstep.com/docs/step-ca/templates/)、[step-ca 发布](https://github.com/smallstep/certificates/releases/tag/v0.30.2) | 模板可写 URI SAN；macOS 与 Linux 都有官方包与镜像 | 签发方比较（未选） |
 | [java-spiffe](https://github.com/spiffe/java-spiffe/blob/v0.9.0/java-spiffe-provider/README.md) | 证书由 Workload API 推送更新，握手时取当前证书 | 以后接 SPIRE 时的身份来源；出站客户端每次握手取当前证书的做法 |
 | [Spring Boot SSL](https://docs.spring.io/spring-boot/reference/features/ssl.html)、[`SslBundles`](https://docs.spring.io/spring-boot/api/java/org/springframework/boot/ssl/SslBundles.html)、[HTTP 客户端](https://docs.spring.io/spring-boot/4.0/reference/io/rest-client.html)、[Web 服务器](https://docs.spring.io/spring-boot/4.0/how-to/webserver.html) | PEM 证书包可开 `reload-on-update`，文档列出的热重载组件只有 Tomcat 与 Netty 服务端；讲客户端用证书包的页面没提重载；用属性不能同时配 HTTP 与 HTTPS 两个连接器 | 服务端热重载；出站客户端用动态密钥管理器；HTTP 宽松模式的取舍 |
 | [OWASP 微服务安全备忘单](https://cheatsheetseries.owasp.org/cheatsheets/Microservices_Security_Cheat_Sheet.html) | 服务间认证有 mTLS 与令牌两种既有模式，难点是密钥发放、引导信任、吊销和轮换；服务级授权：“Each service must enforce access to its protected operations, including internal calls.”；网关检查只是补充；校验无法完成时应拒绝 | 白名单；提供方按方法授权；失败即拒绝 |
@@ -703,6 +800,28 @@ fleet:
 | [apache/dubbo#16589](https://github.com/apache/dubbo/issues/16589)、[#16590](https://github.com/apache/dubbo/pull/16590)、[#16618](https://github.com/apache/dubbo/pull/16618) | 握手缺陷已修于 3.3 分支；原生 xDS mTLS 与按身份授权已合入；都未发版 | 过渡补丁与删除条件 |
 | [gRPC 认证指南](https://grpc.io/docs/guides/auth/) | 通道凭证加每次调用的凭证；多数实现拒绝在不加密的通道上发送凭证 | 令牌只在 TLS 上发送 |
 | [Istio 协议选择](https://istio.io/latest/docs/ops/configuration/traffic-management/protocol-selection/)、[CNCF：gRPC](https://www.cncf.io/projects/grpc/) | Istio 明确支持 HTTP、gRPC、TCP 等，未提 Dubbo；gRPC 是 CNCF 项目 | “为什么保留 Dubbo”一节的取舍 |
+
+### 签发方与密钥库
+
+| 来源 | 原文要点 | 与本设计的关系 |
+|---|---|---|
+| [Consul 证书](https://developer.hashicorp.com/consul/docs/secure-mesh/certificate)与其 [Vault 页](https://developer.hashicorp.com/consul/docs/secure-mesh/certificate/vault)、SPIRE v1.16.0 的[服务端文档](https://github.com/spiffe/spire/blob/v1.16.0/doc/spire_server.md)与 [`upstreamauthority.go`](https://github.com/spiffe/spire/blob/v1.16.0/pkg/server/catalog/upstreamauthority.go)、[cert-manager 签发器](https://cert-manager.io/docs/configuration/issuers/)、[Istio 插入 CA 证书](https://istio.io/latest/docs/tasks/security/cert-management/plugin-ca-cert/)、Linkerd 的[生成证书](https://linkerd.io/2/tasks/generate-certificates/)与[自动轮换](https://linkerd.io/2/tasks/automatically-rotating-control-plane-tls-credentials/) | Consul、SPIRE、cert-manager 原生对接 Vault；Istio、Linkerd 的文档举 Vault 作生产级或外部 CA；step-ca 只有 cert-manager 的一个外部签发器；根 CA 离线或放在集群外，在线组件只持有中间 CA；SPIRE 与 cert-manager 也能对接 AWS、Google 的托管私有 CA | 用 Vault 这一套接口；根离线；正式环境的另一条路 |
+| SPIRE v1.16.0 的 [Vault 上游插件](https://github.com/spiffe/spire/blob/v1.16.0/doc/plugin_server_upstreamauthority_vault.md)与 [`hashicorp_vault` 密钥管理插件](https://github.com/spiffe/spire/blob/v1.16.0/doc/plugin_server_keymanager_hashicorp_vault.md) | 上游插件经 PKI 引擎签中间 CA；密钥管理插件把签名钥放在 Transit；两者都写明兼容 OpenBao | 以后接 SPIRE 时沿用 OpenBao；第三期签名钥放 Transit |
+| [Istio 安全概念](https://istio.io/latest/docs/concepts/security/)、[Linkerd 自动 mTLS](https://linkerd.io/2/features/automatic-mtls/) | 工作负载一侧生成私钥和 CSR，只把 CSR 发给 CA | 身份来源本地生成密钥，用 `sign` 不用 `issue` |
+| [OWASP 机密管理备忘单](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html)、[OWASP 密钥管理备忘单](https://cheatsheetseries.owasp.org/cheatsheets/Key_Management_Cheat_Sheet.html) | 集中管理、最小权限、审计、自动轮换，点名 Vault 等产品；密钥放 HSM 或隔离的加密服务；CA 签名私钥泄露就能伪造证书和 CRL | 用密钥库；开审计；每个身份最小权限 |
+| [Vault 许可证](https://github.com/hashicorp/vault/blob/main/LICENSE)、[hashicorp/vault#22290](https://github.com/hashicorp/vault/pull/22290)、[v1.15.0](https://github.com/hashicorp/vault/releases/tag/v1.15.0)；[openbao/openbao#282](https://github.com/openbao/openbao/issues/282)、[openbao.org](https://openbao.org/)；[CNCF 项目](https://www.cncf.io/projects/) | Vault 自 1.15.0 起用 BUSL 1.1；OpenBao 用 MPL-2.0，在改许可证之前分叉，是 OpenSSF 的沙箱项目；三者都不是 CNCF 项目 | 选 OpenBao 的理由之一 |
+| Vault 的 [PKI 接口](https://developer.hashicorp.com/vault/api-docs/secret/pki)、[注意事项](https://developer.hashicorp.com/vault/docs/secrets/pki/considerations)、[`path_roles.go`](https://github.com/hashicorp/vault/blob/main/builtin/logical/pki/path_roles.go)；OpenBao 的 [PKI 接口](https://openbao.org/docs/api/secret/pki/)、[注意事项](https://openbao.org/docs/secrets/pki/considerations/) | `internal` 生成的私钥取不回；`sign` 收 CSR、不返回私钥，`issue` 在服务端生成私钥；`allowed_uri_sans` 可设确定值，没有限制个数或要求必须出现的字段；`ttl` 不超过 `max_ttl`；一个挂载可有多个签发者；社区版有 CRL、OCSP 与自动清理 | 每个身份一个角色；只交 CSR；身份来源核对 URI SAN；中间 CA 换发时新旧并存 |
+| [hashicorp/vault#29245](https://github.com/hashicorp/vault/pull/29245)、[#31627](https://github.com/hashicorp/vault/issues/31627)、[openbao/openbao#4104](https://github.com/openbao/openbao/issues/4104) | Vault 1.19 起签中间 CA 时可加 URI 等名字约束，URI 约束只写主机名；OpenBao 只认 DNS 约束，URI 约束被忽略（未关闭） | 名字约束由离线根加，作纵深防御 |
+| Vault 的[封印](https://developer.hashicorp.com/vault/docs/concepts/seal)、[PKCS#11](https://developer.hashicorp.com/vault/docs/configuration/seal/pkcs11)、[transit 封印](https://developer.hashicorp.com/vault/docs/configuration/seal/transit)；OpenBao 的[封印](https://openbao.org/docs/concepts/seal/)、[static 封印](https://openbao.org/docs/configuration/seal/static/)、[2.4.0](https://openbao.org/community/release-notes/2-4-0/) 与 [2.7.0](https://openbao.org/community/release-notes/2-7-0/) 发布说明 | 重启后都处于封存状态；Vault 的 PKCS#11 要企业版，transit 封印各版本都有；OpenBao 2.4.0 起有 static 封印，32 字节密钥经文件或环境变量给出，官方只建议在已有可信来源时用；PKCS#11 开源可用，2.7.0 起与云 KMS 改为插件 | static 封印及其差距；选 OpenBao |
+| Vault 的[存储](https://developer.hashicorp.com/vault/docs/configuration/storage)与[集成存储](https://developer.hashicorp.com/vault/docs/internals/integrated-storage)；OpenBao 的[存储](https://openbao.org/docs/configuration/storage/)、[集成存储](https://openbao.org/docs/internals/integrated-storage/)与[架构](https://openbao.org/docs/internals/architecture/) | Vault 推荐集成存储，强烈不建议单节点用于生产；OpenBao 的 Raft 与 PostgreSQL 都可用于生产，新用户推荐 PostgreSQL，2.7.0 删了文件存储；存储在加密屏障之外、被当作不可信 | 存储用 NAS 上的 PostgreSQL |
+| Vault 的[生产加固](https://developer.hashicorp.com/vault/docs/concepts/production-hardening)与 [PGP 加密](https://developer.hashicorp.com/vault/docs/concepts/pgp-gpg-keybase)；OpenBao 的[令牌](https://openbao.org/docs/concepts/tokens/)、[审计](https://openbao.org/docs/audit/)、[JWT/OIDC 认证](https://openbao.org/docs/auth/jwt/) | 初始 root token 只用于初始设置，之后吊销；份额可按持有人用 PGP 加密；有文件审计，敏感值记为加盐哈希；支持 OIDC 浏览器登录 | 初始化、审计与维护者登录 |
+| Vault 的[证书认证](https://developer.hashicorp.com/vault/docs/auth/cert)与 [`path_login.go`](https://github.com/hashicorp/vault/blob/main/builtin/credential/cert/path_login.go)；OpenBao 的[证书认证接口](https://openbao.org/docs/api/auth/cert/)与 [#1687](https://github.com/openbao/openbao/issues/1687)；AppRole 接口（[Vault](https://developer.hashicorp.com/vault/api-docs/auth/approle)、[OpenBao](https://openbao.org/docs/api/auth/approle/)） | 证书认证要客户端证书带 ClientAuth 用途，可按 URI SAN 限定，身份取 CN，校验用 `x509.Verify`、不另设时间；没有 CN 的证书在 OpenBao 登录不了；AppRole 的 `secret_id` 可限时效与次数 | 日常续期走证书认证；首次登记与过期后走 AppRole；CN 取服务名 |
+| Agent 模板（[Vault](https://developer.hashicorp.com/vault/docs/agent-and-proxy/agent/template)、[OpenBao](https://openbao.org/docs/agent-and-proxy/agent/template/)）、证书自动认证（[Vault](https://developer.hashicorp.com/vault/docs/agent-and-proxy/autoauth/methods/cert)、[OpenBao](https://openbao.org/docs/agent-and-proxy/autoauth/methods/cert/)） | `pkiCert` 在证书缺失或快到期时重取，Vault 在寿命的 90%；内容变了才执行命令；证书自动认证每次登录前重读证书文件 | OpenBao 自己的证书；第二期 NAS 上的两个进程 |
+| Spring Vault 的 [4.1.2 发布](https://github.com/spring-projects/spring-vault/releases/tag/4.1.2)、[`VaultPkiOperations`](https://docs.spring.io/spring-vault/reference/api/java/org/springframework/vault/core/VaultPkiOperations.html)、[认证](https://docs.spring.io/spring-vault/reference/vault/authentication.html)、[`LifecycleAwareSessionManager`](https://docs.spring.io/spring-vault/reference/api/java/org/springframework/vault/authentication/LifecycleAwareSessionManager.html)、[`CertificateContainer`](https://docs.spring.io/spring-vault/reference/api/java/org/springframework/vault/core/certificate/CertificateContainer.html) | 4.1.2 用 Spring Framework 7.0.11；有 `signCertificateRequest`，支持 URI SAN；支持证书认证与 AppRole；令牌到期前续期，被拒就重新登录；4.1 起有自动轮换证书的容器 | 身份来源与第三期的客户端 |
+| [OpenBao Kubernetes 认证](https://openbao.org/docs/auth/kubernetes/)、[响应包裹](https://openbao.org/docs/concepts/response-wrapping/)、[Vault AppRole 推荐做法](https://developer.hashicorp.com/vault/docs/auth/approle/approle-pattern) | Kubernetes 认证凭服务账号令牌登录，OpenBao 经 TokenReview 核对；响应包裹令牌只能拆一次、有独立时效，被抢先拆开时原接收方拆不开；AppRole 推荐由可信的编排方转交包裹过的 `secret_id`，`role_id` 走另一条渠道 | 服务的初始凭据 |
+| SPIRE v1.16.0 [服务端文档](https://github.com/spiffe/spire/blob/v1.16.0/doc/spire_server.md)里的节点证明插件 | 共 9 种；`aws_iid`、`azure_imds`、`azure_msi`、`gcp_iit` 依赖公有云，`join_token`、`x509pop`、`tpm_devid`、`k8s_psat`、`sshpop` 不依赖 | 本地化部署接 SPIRE |
+| [OpenBao 插件](https://openbao.org/docs/plugins/)、[插件安装](https://openbao.org/docs/plugins/plugin-installation/) | 外部插件放进插件目录，或写 OCI 镜像自动下载；封印插件只能在配置里声明式注册；文档没写离线做法 | 本地化部署的封印插件 |
+| Transit 接口（[Vault](https://developer.hashicorp.com/vault/api-docs/secret/transit)、[OpenBao](https://openbao.org/docs/api/secret/transit/)）与 [`path_keys.go`](https://github.com/hashicorp/vault/blob/main/builtin/logical/transit/path_keys.go) | 支持 `ecdsa-p256`；`marshaling_algorithm=jws` 输出 JWS 用的签名；可指定 `key_version`；Vault 读取密钥时各版本带公钥；`exportable` 缺省关闭、开了关不掉；`rotate` 是否适用于签名钥，文档有歧义 | 第三期签名钥 |
 
 ### 用户上下文
 
@@ -726,7 +845,7 @@ fleet:
 
 ## 修订记录
 
-初稿（2026-12-01 下午）之后改了三轮。
+初稿（2026-12-01 下午）之后改了四轮。
 
 第一轮：维护者 16:50 要求“不要简化”，初稿里偏离主流的地方改为：
 
@@ -767,6 +886,22 @@ fleet:
 | 响应照 RFC 8693 §2.2 | 写明必需字段、`expires_in`、`scope` 与 §2.2.2 的错误码 | RFC 8693 |
 | 公钥集合只写格式 | 写明 JWK 字段；ES256 签名是 64 字节 R‖S，用 JOSE 库 | RFC 7517、7518 |
 | 根钥离线 | 至少两份放在不同位置；中间钥与 HSM、KMS 的差距列进“已知边界”，维护者定 dev 先加密放 NAS | step-ca 生产部署页 |
+
+第四轮：维护者 21:21 定“直接把密钥放入密钥库”，签发方改为 OpenBao（维护者 12-02 09:07 批准）：
+
+| 原写法 | 改为 | 依据 |
+|---|---|---|
+| step-ca 作在线 CA | OpenBao，只用与 Vault 相同的接口 | 主流项目的对接；OWASP 两份备忘单；许可与治理 |
+| 中间 CA 私钥按密码加密，放在 CA 的卷上 | 在 OpenBao 里生成、不出库；OpenBao 用 static 封印无人值守重启，差距列进“已知边界” | PKI 接口；OpenBao static 封印页 |
+| Badger 数据库 | NAS 上已有的 PostgreSQL | OpenBao 存储页；单节点 Raft 两家都不建议 |
+| 首次登记用一次性 JWK 令牌 | AppRole：dev 的凭据长期有效，兼作过期后的取证；正式环境只能用一次 | AppRole 接口 |
+| 续期调 `/rekey` | 凭当前证书经证书认证登录，把本地新密钥的 CSR 交给 `sign` | 证书认证与 PKI 接口；Istio、Linkerd 在工作负载侧生成私钥 |
+| 过期后用续期令牌续上 | 过期证书登录不了，dev 用 AppRole 凭据取新证书 | `path_login.go` |
+| 名字约束兜底 | 每次签发都过角色检查；名字约束由离线根加，作纵深防御 | PKI 接口、openbao/openbao#4104 |
+| 被动吊销靠拒绝续期 | 停用该身份的两种登录；各服务仍不查 CRL 或 OCSP | PKI 注意事项 |
+| Prometheus、检索引擎用 step CLI 守护进程续期 | 用 OpenBao Agent | Agent 模板页 |
+| 签名钥存在 user 的库里，主密钥来自环境变量 | 放在 OpenBao 的 Transit 里，私钥不出库 | Transit 接口；SPIRE 的 `hashicorp_vault` 插件；OWASP 密钥管理备忘单 |
+| 没写正式环境与本地化部署 | 新增“以后上正式环境与本地化部署”：OpenBao 集群；云 KMS、HSM 或人工解封；根离线或进 HSM；进容器后加 SPIRE；内网镜像、插件与时间；每个环境要放什么；云托管与 Vault 企业版是另两条路 | 维护者 12-02 的提问与要求；OpenBao 封印、存储、插件、Kubernetes 认证与响应包裹页；Vault 集成存储页与 AppRole 推荐做法；SPIRE 节点证明；cert-manager 签发器列表；OWASP |
 
 ## 实测记录
 
