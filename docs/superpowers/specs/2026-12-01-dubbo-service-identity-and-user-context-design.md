@@ -359,7 +359,7 @@ fleet:
 | 3. 消费端更换证书 | 身份来源通知证书已更换时，按 Dubbo 内部结构重建各连接客户端的 `SslContext`，之后新建的连接（含断线重连）出示新证书；已建立的连接不动（与上游 #16640 相同） | 升到含 #16640 的 Dubbo（预计 3.3.8） | 不刷新时断线重连仍出示原证书（上游修好后这条失败，提醒删除）；刷新后已建立的连接不变，断线重连出示新证书 |
 | 4. 不经过滤器链的调用求服务端期望 | 消费方建流时调用线程上没有期望的，只认 Dubbo 取提供方元数据时自己建的引用（`MetadataService`、`MetadataServiceV2`：3.3.7 的 `MetadataUtils#referMetadataService` 取协议时不要包装，开了 auth 也只挂 `-default,consumersign`，没有消费方过滤器）：反射读 `TripleClientCall` 的 `requestMetadata.service` 得到接口名（3.3.7 在调建流工厂前已赋值），是这两个才按框架接口的规则求期望；其余不经过滤器链的调用（接口名取自 URL 路径，应用级服务发现时由对端提供）与读不到接口名的，两种模式都按“没有期望”拒绝（utils 2.1.4 加、2.1.5 收窄，第七轮） | Dubbo 取元数据的引用改为带过滤器链，或 Dubbo 提供核对服务端证书身份的扩展点（与服务端身份核对同删） | 真实 Triple 加 TLS，照 `MetadataUtils` 建不带过滤器链的引用：元数据接口在信任域内放行；业务接口、路径写成框架包名的调用两种模式都按“没有期望”拒绝；补丁所读的内部字段另有守护 |
 
-身份过滤器不能被配置去掉（utils 2.1.5，第七轮）：白名单与服务端期望都在两个 Dubbo 过滤器里执行，而 Dubbo 的 filter 配置能去掉它们（`-名字`、`-default`）。启动模式不是 `off` 时，服务或引用最终的 filter 配置（提供方、消费方配置与服务、引用自己的按 Dubbo 拼 URL 的口径合起来，含配置中心的外部配置）去掉了身份过滤器，就在导出或引用之前启动失败；显式列回的照常。共享 `dubbo.yaml` 设 `dubbo.registry.use-as-config-center: false`：没配配置中心时 Dubbo 会把注册中心当配置中心、读注册分组里的 `dubbo.properties`，而服务账号对注册分组有写权限。本服务群不用 Dubbo 的动态配置与治理规则，灰度路由靠静态标签。
+身份过滤器不能被配置去掉（utils 2.1.5，第七轮）：白名单与服务端期望都在两个 Dubbo 过滤器里执行，而 Dubbo 的 filter 配置能去掉它们（`-名字`、`-default`）。启动模式不是 `off` 时，服务或引用最终的 filter 配置（提供方、消费方配置与服务、引用自己的按 Dubbo 拼 URL 的口径合起来，含配置中心的外部配置）去掉了身份过滤器，就在导出或引用之前启动失败；显式列回的照常。Dubbo 自己在内部模块导出的 `MetadataService`、`MetadataServiceV2` 除外（utils 2.1.6，第八轮）：Dubbo 建它们时固定 `filter=-default`（框架接口不经过滤器链），这两个接口正是消费端不经过滤器链时只认的两个，调用方仍要过 mTLS 握手（框架接口接受信任域内任意身份）；业务模块里的同名接口、Dubbo 其他内部服务（指标服务、MCP 等）照常核对，要打开那些服务先定身份怎么核对。共享 `dubbo.yaml` 设 `dubbo.registry.use-as-config-center: false`：没配配置中心时 Dubbo 会把注册中心当配置中心、读注册分组里的 `dubbo.properties`，而服务账号对注册分组有写权限。本服务群不用 Dubbo 的动态配置与治理规则，灰度路由靠静态标签。
 
 - 补丁 1 关掉的是整个 JVM 的 Netty 默认主机名校验，靠服务端身份核对顶上。已读源码确认：reactor-netty 的 HTTP 客户端会在每个连接上显式打开主机名校验；rag 调引擎用的是 JDK 客户端，不走 Netty。
 - 服务端身份核对用的是公共扩展点。3.3.8 起，如果能为每个引用配置期望的服务器名，就可以改用原生主机名校验去核对 DNS SAN，届时再评估删除。
@@ -934,6 +934,12 @@ fleet:
 | （没写）策略推送的绑定 | 策略由快照自己绑定与校验（信任域与服务名要能构成 SPIFFE ID），不注册成 `@ConfigurationProperties` bean；环境后处理器刷新时不再读环境 | 复查：写错的推送在 Spring Cloud 刷新里抛错，全服务群的 Nacos 刷新停下，拒收计数也走不到 |
 | 吊销：已签证书最长 24 小时失效 | 补上“已建立的连接不受证书过期影响，要立刻切断就重启与之相连的服务” | 证书只在握手时核对（本设计第五轮的换证书做法同理） |
 | Terraform 用专用 AppRole | Terraform 只用维护者的管理登录；OIDC 只放 `openbao-admin` 组 | 复查：那个 AppRole 能改策略与认证方式、能签任意身份，`secret_id` 永不过期，实际是长期管理员凭据；Vault 生产加固要求不留长期管理凭据 |
+
+第八轮：2.1.5 上线复验（12-02 晚，8 个服务升 2.1.5 后经 IDEA 重启）发现守卫拦下了 Dubbo 自己的元数据服务：
+
+| 原写法 | 改为 | 依据 |
+|---|---|---|
+| 最终 filter 去掉身份过滤器就启动失败（不分服务） | Dubbo 在内部模块导出的 `MetadataService`、`MetadataServiceV2` 除外；业务模块里的同名接口、Dubbo 其他内部服务照常核对 | Dubbo 3.3.7 `InternalServiceConfigBuilder` 在应用的内部模块里建这些服务、固定 `filter=-default`；三个提供方启动时元数据服务被拒（`DefaultApplicationDeployer` ERROR，错误码 5-14），消费方靠本地元数据缓存才没断，缓存未命中就找不到服务 |
 
 ## 实测记录
 
