@@ -37,6 +37,8 @@ AI 文件示意（仅键与占位符；真实值不能粘进对话或 Git）：
 
 ai-agent 可选键为公开模板的 `GITHUB_GOOGLE_API_KEY` / `GITHUB_GOOGLE_BASE_URL` / `GITHUB_GOOGLE_CHAT_MODEL`、DeepSeek 的 API_KEY/BASE_URL/MODEL、Qwen 的 API_KEY/BASE_URL/CHAT_MODEL。rag 可选 `GITHUB_RAG_QWEN_API_KEY` / `GITHUB_RAG_QWEN_BASE_URL` / `GITHUB_RAG_ENGINE_URL`（引擎的共享密钥 `GITHUB_RAG_ENGINE_API_KEY` 第5阶段退役，rag 改用 Keycloak 客户端凭证）。其余六个服务本批没有额外 OS 键，不接受 AI 的文件。
 
+服务身份（2026-12-02 第一期，utils 2.1.3 起）：除 gateway 外的 8 个 Dubbo 服务都可配 `FLEET_SECURITY_IDENTITY_DIRECTORY`（私有目录，绝对路径）、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`（信任包根证书 DER 的 SHA-256，64 位小写十六进制）、`FLEET_SECURITY_IDENTITY_OPENBAO_URI`（OpenBao 地址，必须 `https`）。它们经 Spring 宽松绑定落到 `fleet.security.identity.directory`、`fleet.security.identity.bundle.sha256`、`fleet.security.identity.openbao.uri`，服务的 yml 与 Nacos 不加占位符；值不是秘密，但每台机器不同，所以和其它键一样只写进本服务的私有 JSON。gateway 不走 Dubbo，带这三项的文件给 gateway 用会被拒（`SERVICE_ENV_FIELDS_INVALID`）；格式不对按 `SERVICE_ENV_VALUES_INVALID` 拒。
+
 文件同时用于 CLI 与原生 IDE，值须能被 JetBrains 原生 parser 无损表示：拒绝开头空白、美元符号、双引号和控制字符，不裁剪或改写秘密。支持的 `#`、单引号、反斜线和 Unicode 以受管双引号格式写入 `.env`；不使用 `shlex.quote`，不执行变量展开。若实际凭据超出该格式，停止并调整受支持的输入方案，不能静默转义成另一个值。
 
 ## 持久绑定与 CLI

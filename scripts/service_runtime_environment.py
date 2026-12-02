@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from urllib.parse import urlsplit
 
 SERVICES=frozenset({'gateway','user','ai-agent','ai','ai-memory','rag','mcp','message','report'})
 AI_KEYS=frozenset({'AI_STORAGE_KEK_B64','AI_STORAGE_KEK_ID','AI_STORAGE_ALLOWED_ORIGINS',
@@ -18,6 +19,12 @@ SERVICE_KEYS.update(ai=AI_KEYS,**{
                          'GITHUB_DEEPSEEK_API_KEY','GITHUB_DEEPSEEK_BASE_URL','GITHUB_DEEPSEEK_MODEL',
                          'GITHUB_QWEN_API_KEY','GITHUB_QWEN_BASE_URL','GITHUB_QWEN_CHAT_MODEL'}),
     'rag':frozenset({'GITHUB_RAG_QWEN_API_KEY','GITHUB_RAG_QWEN_BASE_URL','GITHUB_RAG_ENGINE_URL'})})
+# 服务身份（2026-12-02 第一期）：8 个 Dubbo 服务的私有目录（绝对路径）、信任包指纹（64 位小写十六进制）与 OpenBao 地址
+# （https），每台机器不同，经 Spring 宽松绑定落到 fleet.security.identity.*；gateway 不走 Dubbo，不给。
+IDENTITY_KEYS=frozenset({'FLEET_SECURITY_IDENTITY_DIRECTORY','FLEET_SECURITY_IDENTITY_BUNDLE_SHA256',
+                         'FLEET_SECURITY_IDENTITY_OPENBAO_URI'})
+for _name in SERVICES-{'gateway'}:SERVICE_KEYS[_name]=SERVICE_KEYS[_name]|IDENTITY_KEYS
+SHA256_HEX=re.compile(r'[0-9a-f]{64}')
 STORAGE_PREFIXES=('githubminio','githuboss','githubcos','githubs3','githubstorage','githubaliyunoss')
 STORAGE_NAMES=frozenset({'githubaliyunaccesskey','githubaliyunaccesskeyid','githubaliyunaccesskeysecret'})
 MODEL_SCOPES=(('githubgoogle',frozenset({'ai-agent'})),('githubdeepseek',frozenset({'ai-agent'})),
@@ -113,6 +120,17 @@ def native_env_contents(values):
         except (UnicodeError,ValueError):raise EnvironmentError('SERVICE_ENV_ENCODING_INVALID')from None
     return ''.join(f'{key}="{values[key]}"\n'for key in sorted(values))
 
+def identity_values(values):
+    """服务身份三项的格式：目录是绝对路径，指纹是 64 位小写十六进制，OpenBao 地址是带主机的 https。"""
+    directory=values.get('FLEET_SECURITY_IDENTITY_DIRECTORY')
+    if directory is not None and not Path(directory).is_absolute():raise EnvironmentError('SERVICE_ENV_VALUES_INVALID')
+    fingerprint=values.get('FLEET_SECURITY_IDENTITY_BUNDLE_SHA256')
+    if fingerprint is not None and not SHA256_HEX.fullmatch(fingerprint):raise EnvironmentError('SERVICE_ENV_VALUES_INVALID')
+    uri=values.get('FLEET_SECURITY_IDENTITY_OPENBAO_URI')
+    if uri is not None:
+        parts=urlsplit(uri)
+        if parts.scheme!='https' or not parts.hostname:raise EnvironmentError('SERVICE_ENV_VALUES_INVALID')
+
 def load_service_environment(path,service,expected=None):
     if service not in SERVICE_KEYS:raise EnvironmentError('SERVICE_ENV_SCOPE_INVALID')
     raw=private_bytes(path,expected)
@@ -121,6 +139,7 @@ def load_service_environment(path,service,expected=None):
     except (UnicodeError,ValueError):raise EnvironmentError('SERVICE_ENV_JSON_INVALID')from None
     if not isinstance(value,dict)or not value or not set(value)<=SERVICE_KEYS[service]:raise EnvironmentError('SERVICE_ENV_FIELDS_INVALID')
     native_env_contents(value)
+    identity_values(value)
     return value,{'path':str(Path(path)),'sha256':hashlib.sha256(raw).hexdigest(),'keys':sorted(value)}
 
 def binding_references(value):
@@ -145,6 +164,7 @@ def select_environment(service,references=None,explicit=None):
 def process_environment(base,service,overrides):
     if service not in SERVICE_KEYS or not set(overrides)<=SERVICE_KEYS[service]:raise EnvironmentError('SERVICE_ENV_SCOPE_INVALID')
     native_env_contents(overrides)
+    identity_values(overrides)
     clean={k:v for k,v in base.items()if not controlled_service_name(k)}
     clean.update(overrides)
     return clean

@@ -48,6 +48,28 @@ class ServiceEnvironmentTests(unittest.TestCase):
             with self.subTest(kind=raw[:20]):
                 self.path.write_bytes(raw)
                 with self.assertRaises(service.EnvironmentError):service.load_service_environment(self.path,'ai')
+    def test_identity_keys_allowed_for_dubbo_services_only(self):
+        identity={'FLEET_SECURITY_IDENTITY_DIRECTORY':str(self.root/'identity'),
+                  'FLEET_SECURITY_IDENTITY_BUNDLE_SHA256':'ab'*32,
+                  'FLEET_SECURITY_IDENTITY_OPENBAO_URI':'https://openbao.github-dev.internal:8200'}
+        self.save(identity)
+        for name in ['user','ai-agent','ai','ai-memory','rag','mcp','message','report']:
+            with self.subTest(service=name):
+                self.assertEqual(service.load_service_environment(self.path,name)[0],identity)
+        with self.assertRaises(service.EnvironmentError)as raised:service.load_service_environment(self.path,'gateway')
+        self.assertEqual(raised.exception.reason_code,'SERVICE_ENV_FIELDS_INVALID')
+        self.save({**self.values,**identity})
+        self.assertEqual(service.load_service_environment(self.path,'ai')[0],{**self.values,**identity})
+        for key,bad in [('FLEET_SECURITY_IDENTITY_DIRECTORY','relative/identity'),
+                        ('FLEET_SECURITY_IDENTITY_BUNDLE_SHA256','AB'*32),
+                        ('FLEET_SECURITY_IDENTITY_BUNDLE_SHA256','ab'*31),
+                        ('FLEET_SECURITY_IDENTITY_OPENBAO_URI','http://openbao.github-dev.internal:8200'),
+                        ('FLEET_SECURITY_IDENTITY_OPENBAO_URI','https://')]:
+            with self.subTest(key=key,bad=bad):
+                self.save({**identity,key:bad})
+                with self.assertRaises(service.EnvironmentError)as raised:service.load_service_environment(self.path,'user')
+                self.assertEqual(raised.exception.reason_code,'SERVICE_ENV_VALUES_INVALID')
+                with self.assertRaises(service.EnvironmentError):service.process_environment({},'user',{key:bad})
     def test_foreign_service_never_receives_ai_keys_and_only_known_model_consumers_allowed(self):
         key='AI_MODELCONTROLPLANE_VERIFICATIONFILE'
         value=str(self.root/'model-verification.json')
