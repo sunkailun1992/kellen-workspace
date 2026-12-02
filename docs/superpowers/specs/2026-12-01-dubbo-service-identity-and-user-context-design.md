@@ -82,7 +82,8 @@ Dubbo：
 
 - 握手缺陷已确认（apache/dubbo#16589），11-20 修在 3.3 分支（#16590）。
 - 11-29 合入原生 Istio xDS 集成（#16618），含 Triple mTLS、证书身份核对、按身份的允许与拒绝规则，依赖 Istio 下发证书和策略。
-- 两者都没发版，最新仍是 3.3.7。
+- 11-29 合入 TCP TLS 证书刷新（#16640，含 #16631）：新连接用最新的有效证书，已建立的连接保留原 TLS 会话；自定义 `CertProvider` 仍由自己取证书。
+- 三者都没发版，最新仍是 3.3.7。
 
 ### 为什么保留 Dubbo
 
@@ -355,11 +356,11 @@ fleet:
 |---|---|---|---|
 | 1. 关掉 Netty 默认主机名校验 | 模式不是 `off` 时，在任何 Netty `SslContext` 加载之前，由代码设置 `io.netty.handler.ssl.defaultEndpointVerificationAlgorithm=NONE`，随即自检 | 升到含 #16590 的 Dubbo（预计 3.3.8） | 属性生效时，reactor-netty 与 JDK 的 HTTP 客户端遇到主机名不符的证书仍然拒绝；自检失败就启动失败 |
 | 2. 读对端证书 | 按远端地址在 `PortUnificationExchanger.getServers()` 里找服务端，取连接，反射调 `getNioChannel()`，读通道属性 `ssl-session`。任何一步取不到都按“没有身份”处理 | 上游给 Triple 暴露 TLS 会话的公共接口 | 真实 Triple 加 TLS，提供方看到的身份等于调用方证书里的身份 |
-| 3. 消费端更换证书 | 身份来源通知证书已更换时，按 Dubbo 内部结构重建各连接客户端的 `SslContext`，再关掉当前连接让它重连 | 上游支持消费端证书热换 | 换证书后重连，提供方看到的是新证书 |
+| 3. 消费端更换证书 | 身份来源通知证书已更换时，按 Dubbo 内部结构重建各连接客户端的 `SslContext`，之后新建的连接（含断线重连）出示新证书；已建立的连接不动（与上游 #16640 相同） | 升到含 #16640 的 Dubbo（预计 3.3.8） | 不刷新时断线重连仍出示原证书（上游修好后这条失败，提醒删除）；刷新后已建立的连接不变，断线重连出示新证书 |
 
 - 补丁 1 关掉的是整个 JVM 的 Netty 默认主机名校验，靠服务端身份核对顶上。已读源码确认：reactor-netty 的 HTTP 客户端会在每个连接上显式打开主机名校验；rag 调引擎用的是 JDK 客户端，不走 Netty。
 - 服务端身份核对用的是公共扩展点。3.3.8 起，如果能为每个引用配置期望的服务器名，就可以改用原生主机名校验去核对 DNS SAN，届时再评估删除。
-- 握手失败时调用方只看到“没有可用提供方”。交付文档要写明排查入口：看消费端日志里 `NettyConnectionHandler` 的 TLS 报错。
+- 握手失败时调用方只看到“没有可用提供方”。交付文档要写明排查入口：消费端日志里 `SslClientTlsHandler` 的 ERROR “TLS negotiation failed when connecting to remote server.”（附失败原因）和随后 `NettyConnectionHandler` 的 “Channel error”，提供方日志里 `SslServerTlsHandler` 的 ERROR。
 
 #### 6. 模式与切换
 
@@ -608,7 +609,7 @@ fleet:
   3. 给 8 个服务生成 AppRole 凭据、登记首张证书，各服务升级，重新生成 IDEA 环境文件。
   4. 模式改 `permissive`，重启，跑全链路验证并看指标。
   5. 模式改 `strict`，重启，再跑一遍，外加反向用例。
-  6. 观察一个完整的证书续期周期（24 小时），确认两端都换上了新证书。
+  6. 观察一个完整的证书续期周期（24 小时）：两端都续上了新证书，消费端刷新计数增加；旧证书过期后已建立的连接照常可用，新连接与断线重连出示新证书。
 - 第二期：网关、各服务、检索引擎、Prometheus 按 `off`、`permissive`、`strict` 依次切。
 - 第三期：
   1. utils 再发版（新增与修改 RPC 契约）。
@@ -623,7 +624,7 @@ fleet:
 |---|---|
 | 升到含 #16590 的版本（预计 3.3.8） | 删除补丁 1；评估用原生主机名校验加期望服务器名核对 DNS SAN，可行则删除服务端身份核对 |
 | 上游给 Triple 暴露 TLS 会话的公共接口 | 删除补丁 2，改用公共接口 |
-| 上游支持消费端证书热换 | 删除补丁 3 |
+| 升到含 #16640 的版本（预计 3.3.8） | 删除补丁 3（守护测试“不刷新时重连仍出示原证书”会先失败提醒） |
 | 内置 `CertProvider` 支持宽松模式且读不到证书时不再放行 | 删除我们的证书提供器，由 `dubbo.ssl.*` 接管 |
 
 调用方白名单和事务令牌的过滤器保留：Dubbo 原生的按身份授权只随 Istio 提供。
@@ -683,7 +684,7 @@ fleet:
    - 服务端证书的身份不是策略表里的 `provider`：消费方不发请求，提供方调用次数为 0。
    - 策略表里没有的接口：两个方向都拒绝。
    - 框架自带接口在严格模式下可用，应用级服务发现正常。
-   - 提供方与消费方各自换证书后，新连接用上新证书，服务不重启。
+   - 提供方与消费方各自换证书后，新连接用上新证书，服务不重启；已建立的连接与进行中的请求不受影响（慢请求在途时换证书，慢请求照常完成，其余调用不等待）。
    - 白名单改动不重启即生效。
 4. 启动检查：证书缺失、过期且取不到新证书、身份不符、私钥不匹配，各自启动失败并给出原因。
 5. 三处补丁的守护测试，见第一期第 5 节。
@@ -734,8 +735,8 @@ fleet:
 
 - dev 里 9 个服务同机同用户，私钥文件彼此可读，服务身份不构成服务之间的隔离。
 - 三处过渡补丁依赖 Dubbo 3.3.7 的内部实现。Netty 的默认主机名校验在整个 JVM 里被关掉，靠服务身份核对和守护测试兜住；以后同一个 JVM 里新增直接使用 Netty 的 TLS 客户端时，必须显式打开主机名校验。
-- 握手失败在调用方只表现为“没有可用提供方”。
-- 不设连接最长寿命：模式收紧只对新连接生效，已有连接要等断开或重启。主流的 gRPC 与 Envoy 也把它列为可选项，缺省不开。
+- 握手失败在调用方只表现为“没有可用提供方”，排查入口见第一期第 5 节。
+- 不设连接最长寿命：模式收紧与消费端换证书都只对新连接生效，已有连接沿用握手时的 TLS 会话（证书有效期只在握手时核对，旧证书过期后照常可用，身份不变），要等断开或重启。主流的 gRPC 与 Envoy 也把连接最长寿命列为可选项，缺省不开。
 - 事务令牌是不记名凭据，有效期内（5 分钟）可以被信任域内拿到它的服务重放。草案自己也这样说明。
 - Txn-Token 还是草案，本设计与它的 3 处不一致已经列出。
 - OpenBao 跑在 NAS 上，单节点：NAS 长时间不可达时，证书续不上，到期后服务之间的调用会失败；第三期起还签不出新的事务令牌。续期从寿命 2/3 开始，留有 8 小时余量，并会告警。
@@ -796,6 +797,8 @@ fleet:
 | [java-spiffe](https://github.com/spiffe/java-spiffe/blob/v0.9.0/java-spiffe-provider/README.md) | 证书由 Workload API 推送更新，握手时取当前证书 | 以后接 SPIRE 时的身份来源；出站客户端每次握手取当前证书的做法 |
 | [Spring Boot SSL](https://docs.spring.io/spring-boot/reference/features/ssl.html)、[`SslBundles`](https://docs.spring.io/spring-boot/api/java/org/springframework/boot/ssl/SslBundles.html)、[HTTP 客户端](https://docs.spring.io/spring-boot/4.0/reference/io/rest-client.html)、[Web 服务器](https://docs.spring.io/spring-boot/4.0/how-to/webserver.html) | PEM 证书包可开 `reload-on-update`，文档列出的热重载组件只有 Tomcat 与 Netty 服务端；讲客户端用证书包的页面没提重载；用属性不能同时配 HTTP 与 HTTPS 两个连接器 | 服务端热重载；出站客户端用动态密钥管理器；HTTP 宽松模式的取舍 |
 | [OWASP 微服务安全备忘单](https://cheatsheetseries.owasp.org/cheatsheets/Microservices_Security_Cheat_Sheet.html) | 服务间认证有 mTLS 与令牌两种既有模式，难点是密钥发放、引导信任、吊销和轮换；服务级授权：“Each service must enforce access to its protected operations, including internal calls.”；网关检查只是补充；校验无法完成时应拒绝 | 白名单；提供方按方法授权；失败即拒绝 |
+| [apache/dubbo#16640](https://github.com/apache/dubbo/pull/16640)、[`docs/tcp-tls-rotation.md`](https://github.com/apache/dubbo/blob/3.3/docs/tcp-tls-rotation.md)（3.3 分支） | 新接受或新建的连接用最新的有效证书上下文，已建立的连接保留原 TLS 会话；自定义 `CertProvider` 自己取证书；11-29 合入，未发版 | 补丁 3 只对新连接生效；删除条件 |
+| [gRPC Java `AdvancedTlsX509KeyManager`](https://grpc.github.io/grpc-java/javadoc/io/grpc/util/AdvancedTlsX509KeyManager.html) | 证书按代更新，握手时取当前一代；上一代只保留到进行中的握手完成 | 换证书作用于之后的握手，不动已建立的连接 |
 | [Dubbo 安全概览](https://dubbo.apache.org/en/overview/what/core-features/security/) | 通道认证给出服务身份，请求认证给出终端用户，后者以前者为前提；鉴权只支持配合 Istio | 两层的划分与先后；白名单需自写 |
 | [apache/dubbo#16589](https://github.com/apache/dubbo/issues/16589)、[#16590](https://github.com/apache/dubbo/pull/16590)、[#16618](https://github.com/apache/dubbo/pull/16618) | 握手缺陷已修于 3.3 分支；原生 xDS mTLS 与按身份授权已合入；都未发版 | 过渡补丁与删除条件 |
 | [gRPC 认证指南](https://grpc.io/docs/guides/auth/) | 通道凭证加每次调用的凭证；多数实现拒绝在不加密的通道上发送凭证 | 令牌只在 TLS 上发送 |
@@ -845,7 +848,7 @@ fleet:
 
 ## 修订记录
 
-初稿（2026-12-01 下午）之后改了四轮。
+初稿（2026-12-01 下午）之后改了五轮。
 
 第一轮：维护者 16:50 要求“不要简化”，初稿里偏离主流的地方改为：
 
@@ -902,6 +905,14 @@ fleet:
 | Prometheus、检索引擎用 step CLI 守护进程续期 | 用 OpenBao Agent | Agent 模板页 |
 | 签名钥存在 user 的库里，主密钥来自环境变量 | 放在 OpenBao 的 Transit 里，私钥不出库 | Transit 接口；SPIRE 的 `hashicorp_vault` 插件；OWASP 密钥管理备忘单 |
 | 没写正式环境与本地化部署 | 新增“以后上正式环境与本地化部署”：OpenBao 集群；云 KMS、HSM 或人工解封；根离线或进 HSM；进容器后加 SPIRE；内网镜像、插件与时间；每个环境要放什么；云托管与 Vault 企业版是另两条路 | 维护者 12-02 的提问与要求；OpenBao 封印、存储、插件、Kubernetes 认证与响应包裹页；Vault 集成存储页与 AppRole 推荐做法；SPIRE 节点证明；cert-manager 签发器列表；OWASP |
+
+第五轮：实施与整支复查（12-02）发现的问题，维护者 12-02 选定消费端换证书只对新连接生效：
+
+| 原写法 | 改为 | 依据 |
+|---|---|---|
+| 补丁 3：重建 `SslContext` 后关掉当前连接让它重连 | 只重建 `SslContext`，之后新建的连接（含断线重连）出示新证书，已建立的连接不动；删除条件改为升到含 #16640 的 Dubbo | 实测：计划写的重建加公开 `reconnect()` 会每秒换一条连接、停不下来；改成“摘下、关完再重连”后，整支复查实测旧连接要等进行中的请求收尾（最长约 10 秒），这段时间新请求没有连接可用，且一次摘下全部连接。上游 #16640（11-29 合入）的做法是只对新连接生效 |
+| 统一重试见到“没有可用提供方”就按无提供方失败 | 这次尝试开始时目录正在复查，就仍按未发出重试 | 实测：目录复查恰在抛出与判类之间把提供方放回 |
+| 握手失败的排查入口：消费端 `NettyConnectionHandler` 的 TLS 报错 | 消费端 `SslClientTlsHandler` 的 ERROR 加 `NettyConnectionHandler` 的 “Channel error”，提供方 `SslServerTlsHandler` 的 ERROR | Dubbo 3.3.7 源码 |
 
 ## 实测记录
 
