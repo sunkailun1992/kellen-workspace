@@ -19,8 +19,8 @@ SERVICE_KEYS.update(ai=AI_KEYS,**{
                          'GITHUB_DEEPSEEK_API_KEY','GITHUB_DEEPSEEK_BASE_URL','GITHUB_DEEPSEEK_MODEL',
                          'GITHUB_QWEN_API_KEY','GITHUB_QWEN_BASE_URL','GITHUB_QWEN_CHAT_MODEL'}),
     'rag':frozenset({'GITHUB_RAG_QWEN_API_KEY','GITHUB_RAG_QWEN_BASE_URL','GITHUB_RAG_ENGINE_URL'})})
-# 服务身份（2026-12-02 第一期）：8 个 Dubbo 服务的私有目录（绝对路径）、信任包指纹（64 位小写十六进制）与 OpenBao 地址
-# （https），每台机器不同，经 Spring 宽松绑定落到 fleet.security.identity.*；gateway 不走 Dubbo，不给。
+# 服务身份（2026-12-02 第一期起）：私有目录（绝对路径）、信任包指纹（64 位小写十六进制）与 OpenBao 地址（https），
+# 每台机器不同，经 Spring 宽松绑定落到 fleet.security.identity.*；9 个服务都给（第二期起网关也要，见下）。
 IDENTITY_KEYS=frozenset({'FLEET_SECURITY_IDENTITY_DIRECTORY','FLEET_SECURITY_IDENTITY_BUNDLE_SHA256',
                          'FLEET_SECURITY_IDENTITY_OPENBAO_URI'})
 # 服务身份：8 个服务（第一期 Dubbo mTLS）与网关（第二期出站 mTLS 与管理端口 HTTPS）都要本机身份。
