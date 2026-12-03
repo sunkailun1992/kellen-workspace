@@ -133,6 +133,14 @@ tasks.register('plainJava', JavaExec)
                     canary_source = canary / "src/main/java/fixture"
                     canary_source.mkdir(parents=True)
                     (canary_source / "CanaryRouting.java").write_text("package fixture; public class CanaryRouting {}\n")
+                    with (path / "settings.gradle").open("a") as stream:
+                        stream.write("include 'fleet-identity'\n")
+                    identity = path / "fleet-identity"
+                    identity.mkdir()
+                    (identity / "build.gradle").write_text("plugins { id 'java-library' }\ngroup = 'com'\nversion = '1.0'\n")
+                    identity_source = identity / "src/main/java/fixture"
+                    identity_source.mkdir(parents=True)
+                    (identity_source / "WorkloadIdentity.java").write_text("package fixture; public class WorkloadIdentity {}\n")
             else:
                 (source / "App.java").write_text("package fixture; public class App { Utils u; RpcApi r; }\n")
                 with (path / "build.gradle").open("a") as f:
@@ -218,6 +226,31 @@ tasks.register('assertLightweightWorkspace') {
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('VERIFIED lightweight source subproject; company module retained', result.stdout)
         self.assertTrue((self.root / 'utils/fleet-observability/build/classes/java/main/fixture/FleetObservation.class').is_file())
+
+    def test_fleet_identity_uses_utils_subproject_without_maven_local(self):
+        """服务身份第二期：网关不经 utils、按坐标直接依赖 com:fleet-identity，组合构建要换成 utils 的子项目（CI 里没有私服可拉）。"""
+        self.create_builds()
+        (self.root / "gateway/src/main/java/fixture/GatewayIdentity.java").write_text(
+            "package fixture; public class GatewayIdentity { WorkloadIdentity identity; }\n")
+        with (self.root / "gateway/build.gradle").open("a") as stream:
+            stream.write("""
+dependencies {
+    implementation 'com:fleet-identity:999.0'
+}
+tasks.register('assertIdentityWorkspace') {
+    doLast {
+        def dependency = configurations.compileClasspath.incoming.resolutionResult.allDependencies
+                .find { it.requested.displayName == 'com:fleet-identity:999.0' }
+        assert dependency.selected.id instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier
+        assert dependency.selected.id.projectPath == ':fleet-identity'
+        println 'VERIFIED fleet-identity source subproject'
+    }
+}
+""")
+        result = self.gradle(':gateway:compileJava', ':gateway:assertIdentityWorkspace')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('VERIFIED fleet-identity source subproject', result.stdout)
+        self.assertTrue((self.root / 'utils/fleet-identity/build/classes/java/main/fixture/WorkloadIdentity.class').is_file())
 
     def test_traffic_canary_uses_utils_subproject_without_maven_local(self):
         self.create_builds()

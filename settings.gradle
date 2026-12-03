@@ -40,6 +40,8 @@ javaRepositories.each { repo ->
                 if (repo.name == 'utils') {
                     substitute module('com:fleet-observability') using project(':fleet-observability')
                     substitute module('com:traffic-canary') using project(':traffic-canary')
+                    // 服务身份第二期：身份核心子制品；网关不经 utils、按坐标直接依赖它
+                    substitute module('com:fleet-identity') using project(':fleet-identity')
                 }
             }
         }
