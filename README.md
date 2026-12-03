@@ -88,8 +88,10 @@ Jar 的 `Start-Class` 必须匹配声明服务，`Implementation-Version` 必须
 ```bash
 python3 scripts/manage-observed.py collector-start --runtime-env /secure/observability.env
 python3 scripts/manage-observed.py start user --replace-pid <已核个人JVM的PID> \
-  --runtime-env /secure/observability.env --dev-env /secure/github-dev.env
+  --runtime-env /secure/observability.env --dev-env /secure/github-dev.env [--http-mode permissive|strict]
 ```
+
+服务身份第二期：`--http-mode` 填 Nacos `FLEET_SECURITY/fleet-security-policy.yaml` 里 `fleet.security.http.mode` 的当前值（缺省 `off`，探测照旧明文）。不是 `off` 时，健康与指标探测改走 HTTPS，出示 dev-tools 证书（私有身份目录 `FLEET_SECURITY_IDENTITY_DIRECTORY`，缺省 `~/.config/kellen-github/pki`，里的 `github-dev/dev-tools/{cert,key}.pem` 与信任包 `github-dev/bundle.pem`，由私有工具 `dev_tools_cert.py` 签发；剩余不足一小时就拒绝、在停旧 JVM 之前报错）。建连后先核对对端证书恰好是 `spiffe://github-dev/<服务>`，不是就不发请求，运维令牌不交给冒名者；服务端证书不带 IP SAN，所以不核主机名。`strict` 另探一次不带客户端证书的请求：握手照常完成、应用回 403 才算通过（不是连接失败），结果记进运行记录的 `no_client_certificate_http`。
 
 Java 文件日志写入所选 state 目录下的 `logs/`，Boot ECS 保留安全HTTP投影及AI元数据白名单；单服务轮转10MB、保留3期、总上限40MB。不要同步写 NAS 远程文件。Java 在 Mac 运行时，NAS Collector 无法直接读取 Mac 日志，应用主机也需运行文件 Collector；服务器同样复用当地采集器并让 `FLEET_LOG_DIR` 指向所选 state 的 `logs/`。本机入口支持固定官方 `otelcol-contrib 0.164.0`，私有 env 提供 `FLEET_COLLECTOR_PATH`、`FLEET_COLLECTOR_SHA256`、`FLEET_OTLP_TOKEN`；本机数值遥测仅绑定 `127.0.0.1:18888`，不占用现有8888进程。不会自动安装工具、数据库或中间件。
 

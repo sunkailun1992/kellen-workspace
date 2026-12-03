@@ -2,11 +2,13 @@
 """托管个人服务观测进程；私有值只传入子进程环境，不写命令行。"""
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import shlex
 import signal
+import ssl
 import stat
 import subprocess
 import sys
@@ -30,6 +32,11 @@ SERVICES = {
     "ai": (7300, "com.kellen.AiApplication"),
     "gateway": (7100, "com.kellen.GatewayApplication"),
 }
+# 服务身份第二期：HTTP 模式不是 off 时，管理端口是 HTTPS，探测出示 dev-tools 证书（私有工具 dev_tools_cert.py 签发）。
+TRUST_DOMAIN = "github-dev"
+HTTP_MODES = ("off", "permissive", "strict")
+# dev-tools 证书剩余不足一小时就不用（设计：脚本运行前先取一张新证书）
+DEV_TOOLS_MINIMUM_SECONDS = 3600
 # 官方 0.164.0 darwin_arm64 archive SHA af6a0c56… 校验后提取的原始二进制摘要。
 # 版本升级须重做 native validate/实际 filelog 出站验证，不能仅改私有 env 绕过固定版本。
 PINNED_COLLECTOR_SHA256 = "4d60abcd101c768268f885e3c42a5d2ca083d9d7461c68c6c77dc044371aa0c5"
@@ -81,7 +88,67 @@ def stop_owned(pid, service):
         raise TimeoutError("old personal JVM did not stop; no forced kill attempted")
 
 
-def http_status(url, token=None):
+def identity_files(directory):
+    """私有身份目录（同各服务的 FLEET_SECURITY_IDENTITY_DIRECTORY）里的信任包与 dev-tools 证书、私钥。"""
+    base = Path(directory) / TRUST_DOMAIN
+    files = base / "bundle.pem", base / "dev-tools" / "cert.pem", base / "dev-tools" / "key.pem"
+    for path in files:
+        if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.geteuid():
+            raise ValueError("dev-tools identity files missing; run the private dev_tools_cert.py first")
+    if files[2].stat().st_mode & 0o077:
+        raise ValueError("dev-tools private key must be owner-only")
+    return files
+
+
+def no_client_certificate_context(directory):
+    """只按信任包校验服务端证书链、不出示客户端证书；服务端证书不带 IP SAN，主机名不核，改由握手后核 SPIFFE 身份。"""
+    bundle, _, _ = identity_files(directory)
+    context = ssl.create_default_context(cafile=str(bundle))
+    context.check_hostname = False
+    return context
+
+
+def dev_tools_context(directory):
+    """出示 dev-tools 证书；证书缺失或一小时内到期就拒绝（设计：脚本运行前先取一张新证书）。"""
+    _, certificate, key = identity_files(directory)
+    checked = subprocess.run(["openssl", "x509", "-checkend", str(DEV_TOOLS_MINIMUM_SECONDS), "-noout",
+                              "-in", str(certificate)], capture_output=True)
+    if checked.returncode != 0:
+        raise ValueError("dev-tools certificate expires too soon; run the private dev_tools_cert.py first")
+    context = no_client_certificate_context(directory)
+    context.load_cert_chain(str(certificate), str(key))
+    return context
+
+
+def spiffe_ids(peer):
+    return [value for key, value in (peer or {}).get("subjectAltName", ()) if key == "URI"]
+
+
+def https_status(url, token, tls, identity):
+    """建连后先核对对端证书恰好是 spiffe://github-dev/<identity>，不是就不发请求（运维令牌不交给冒名者）。"""
+    parts = urlsplit(url)
+    connection = http.client.HTTPSConnection(parts.hostname, parts.port, context=tls, timeout=3)
+    try:
+        try:
+            connection.connect()
+        except OSError:
+            return None
+        if spiffe_ids(connection.sock.getpeercert()) != [f"spiffe://{TRUST_DOMAIN}/{identity}"]:
+            raise ValueError("management port presented another service identity; request not sent")
+        try:
+            connection.request("GET", parts.path or "/", headers={"actuatorReq": token} if token else {})
+            return connection.getresponse().status
+        except (OSError, http.client.HTTPException):
+            return None
+    finally:
+        connection.close()
+
+
+def http_status(url, token=None, tls=None, identity=None):
+    if urlsplit(url).scheme == "https":
+        if tls is None or not identity:
+            raise ValueError("https probe needs a TLS context and the expected service identity")
+        return https_status(url, token, tls, identity)
     request = urllib.request.Request(url, headers={"actuatorReq": token} if token else {})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -120,6 +187,18 @@ def service_start(args, environment, state):
                        LOGGING_LOGBACK_ROLLINGPOLICY_MAX_FILE_SIZE="10MB",
                        LOGGING_LOGBACK_ROLLINGPOLICY_MAX_HISTORY="3",
                        LOGGING_LOGBACK_ROLLINGPOLICY_TOTAL_SIZE_CAP="40MB")
+    mode = getattr(args, "http_mode", "off")
+    if mode not in HTTP_MODES:
+        raise ValueError("http mode must be off, permissive or strict")
+    scheme = "http" if mode == "off" else "https"
+    identity_directory = Path(environment.get("FLEET_SECURITY_IDENTITY_DIRECTORY")
+                              or Path.home() / ".config/kellen-github/pki")
+    # 证书在停旧 JVM 之前就核对好：缺证书或快到期时不动旧进程
+    client = dev_tools_context(identity_directory) if mode != "off" else None
+
+    def probe(url, probe_token=None):
+        return http_status(url, probe_token, tls=client, identity=service if client else None)
+
     management_port = {"gateway": 17100, "ai-agent": 17310}.get(service, SERVICES[service][0])
     management_host = "127.0.0.1"
     if service in {"gateway", "ai-agent"}:
@@ -158,19 +237,25 @@ def service_start(args, environment, state):
         same_process = len(pids) == 1 and listener(management_port) == pids
         # 独立管理端口会迁走 Actuator health；业务端口由已核 JVM 的监听归属验证。
         # 归属不符时连令牌探测也不发送，避免对其它本机服务泄露运维令牌。
-        health = http_status(f"http://{management_host}:{management_port}/actuator/health") if same_process else None
-        base = f"http://{management_host}:{management_port}/actuator/prometheus"
-        metrics = http_status(base, token) if same_process else None
+        health = probe(f"{scheme}://{management_host}:{management_port}/actuator/health") if same_process else None
+        base = f"{scheme}://{management_host}:{management_port}/actuator/prometheus"
+        metrics = probe(base, token) if same_process else None
         if same_process and health == 200 and metrics == 200:
-            unauth = http_status(base)
-            wrong = http_status(base, "safe-invalid-observability-probe")
+            unauth = probe(base)
+            wrong = probe(base, "safe-invalid-observability-probe")
             if unauth not in {401, 403} or wrong not in {401, 403}:
                 raise ValueError("management token boundary failed")
+            if mode == "strict":
+                # strict：不带客户端证书的握手照常完成，应用按身份回 403（不是连接失败）
+                bare = http_status(base, token, tls=no_client_certificate_context(identity_directory), identity=service)
+                if bare != 403:
+                    raise ValueError("strict management port accepted a caller without a client certificate")
+                record["no_client_certificate_http"] = bare
             if listener(management_port) != pids:
                 raise RuntimeError("management listener changed during verification")
             record.update(status="verified", jvm_pid=pids[0], health_http=health, metrics_http=metrics,
                           unauthorized_http=unauth, wrong_token_http=wrong, management_port=management_port,
-                          business_port_listening=True)
+                          business_port_listening=True, http_mode=mode)
             (state / "logs" / f"{service}.json").chmod(0o600)
             write_record(state / f"{service}.json", record)
             print(json.dumps(record, ensure_ascii=False), flush=True)
@@ -262,6 +347,8 @@ def main():
     parser.add_argument("--state-dir", type=Path, default=ROOT / "build/observability-runtime")
     parser.add_argument("--replace-pid", type=int)
     parser.add_argument("--timeout", type=int, default=180)
+    # Nacos FLEET_SECURITY 里 fleet.security.http.mode 的当前值；不是 off 时探测走 HTTPS 并出示 dev-tools 证书
+    parser.add_argument("--http-mode", choices=HTTP_MODES, default="off")
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state_dir.resolve()
