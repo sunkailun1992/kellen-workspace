@@ -20,6 +20,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-01-dubbo-service-identity-and-user-context-design.md`（第九轮，kellen-workspace `19ba910`；本计划只覆盖其中“第二期：内部 HTTP mTLS”）。第一期已于 2026-12-03 结项，utils 2.1.7，8 个服务以 strict 运行。
 
+**批准：** 维护者 2026-12-03 17:14 选“新会话内联执行”，视为批准本计划，含开头 12 条取舍。执行方式：superpowers:executing-plans 在新会话内联执行，最后由全新上下文的子代理复查整个分支。
+
 ## 计划层面的取舍（相对设计稿，请维护者审）
 
 依据都已核对官方文档或上游源码（12-03 调研）。实施时写进台账的 `Ruling:` 行。
