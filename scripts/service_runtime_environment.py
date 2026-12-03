@@ -23,7 +23,8 @@ SERVICE_KEYS.update(ai=AI_KEYS,**{
 # （https），每台机器不同，经 Spring 宽松绑定落到 fleet.security.identity.*；gateway 不走 Dubbo，不给。
 IDENTITY_KEYS=frozenset({'FLEET_SECURITY_IDENTITY_DIRECTORY','FLEET_SECURITY_IDENTITY_BUNDLE_SHA256',
                          'FLEET_SECURITY_IDENTITY_OPENBAO_URI'})
-for _name in SERVICES-{'gateway'}:SERVICE_KEYS[_name]=SERVICE_KEYS[_name]|IDENTITY_KEYS
+# 服务身份：8 个服务（第一期 Dubbo mTLS）与网关（第二期出站 mTLS 与管理端口 HTTPS）都要本机身份。
+for _name in SERVICES:SERVICE_KEYS[_name]=SERVICE_KEYS[_name]|IDENTITY_KEYS
 SHA256_HEX=re.compile(r'[0-9a-f]{64}')
 STORAGE_PREFIXES=('githubminio','githuboss','githubcos','githubs3','githubstorage','githubaliyunoss')
 STORAGE_NAMES=frozenset({'githubaliyunaccesskey','githubaliyunaccesskeyid','githubaliyunaccesskeysecret'})

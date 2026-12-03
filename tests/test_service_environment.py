@@ -48,16 +48,22 @@ class ServiceEnvironmentTests(unittest.TestCase):
             with self.subTest(kind=raw[:20]):
                 self.path.write_bytes(raw)
                 with self.assertRaises(service.EnvironmentError):service.load_service_environment(self.path,'ai')
-    def test_identity_keys_allowed_for_dubbo_services_only(self):
+    def test_gateway_receives_identity_keys(self):
+        """服务身份第二期：网关出站 mTLS 与管理端口 HTTPS 也要本机身份（私有目录、信任包指纹、OpenBao 地址）。"""
+        identity={'FLEET_SECURITY_IDENTITY_DIRECTORY':str(self.root/'identity'),
+                  'FLEET_SECURITY_IDENTITY_BUNDLE_SHA256':'cd'*32,
+                  'FLEET_SECURITY_IDENTITY_OPENBAO_URI':'https://openbao.github-dev.internal:8200'}
+        self.assertTrue(service.IDENTITY_KEYS<=service.SERVICE_KEYS['gateway'])
+        self.assertEqual(service.process_environment({},'gateway',identity)['FLEET_SECURITY_IDENTITY_BUNDLE_SHA256'],'cd'*32)
+
+    def test_identity_keys_allowed_for_every_service(self):
         identity={'FLEET_SECURITY_IDENTITY_DIRECTORY':str(self.root/'identity'),
                   'FLEET_SECURITY_IDENTITY_BUNDLE_SHA256':'ab'*32,
                   'FLEET_SECURITY_IDENTITY_OPENBAO_URI':'https://openbao.github-dev.internal:8200'}
         self.save(identity)
-        for name in ['user','ai-agent','ai','ai-memory','rag','mcp','message','report']:
+        for name in ['user','ai-agent','ai','ai-memory','rag','mcp','message','report','gateway']:
             with self.subTest(service=name):
                 self.assertEqual(service.load_service_environment(self.path,name)[0],identity)
-        with self.assertRaises(service.EnvironmentError)as raised:service.load_service_environment(self.path,'gateway')
-        self.assertEqual(raised.exception.reason_code,'SERVICE_ENV_FIELDS_INVALID')
         self.save({**self.values,**identity})
         self.assertEqual(service.load_service_environment(self.path,'ai')[0],{**self.values,**identity})
         for key,bad in [('FLEET_SECURITY_IDENTITY_DIRECTORY','relative/identity'),
