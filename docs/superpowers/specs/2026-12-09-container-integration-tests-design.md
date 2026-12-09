@@ -1,7 +1,7 @@
 # 容器化集成测试，以及用 RustFS 替换 MinIO（设计）
 
 - 日期：2026-12-09（新加坡时间）
-- 状态：草稿，待维护者批准
+- 状态：已批准（2026-12-09 17:3x，维护者选“批准（推荐）”）。写实施计划时改正三处笔误：utils 的 PostgreSQL 用例数 7 → 5（两处）；message 的新版本 1.5.10 → 1.6.0（message 的版本规则是补丁位到 9 就进位）。实施计划见 `docs/superpowers/plans/2026-12-09-container-integration-tests.md`。
 - 已定：
   - 2026-12-08 22:5x：维护者批准 6 阶段之外四个缺口的顺序：容器化集成测试 → 服务间熔断限流 → 环境隔离 → 镜像交付与 k8s。本稿是第一项。
   - 2026-12-09 15:32：维护者定，中间件不再装在本机，都装在 NAS 上。
@@ -55,7 +55,7 @@ PostgreSQL 表结构与迁移测试：
 | message | 13（3 类） | 跑 |
 | rag、mcp、report | 各 2 | 跑 |
 | ai-agent | 1 | 从没跑过（CI 没起 PostgreSQL） |
-| utils | 7 | 从没跑过（CI 没起 PostgreSQL） |
+| utils | 5（4 类） | 从没跑过（CI 没起 PostgreSQL） |
 
 7 个服务（user、ai、ai-memory、rag、mcp、report、message）各带一份 129 行的 `PostgresqlSchemaFixture`。其中 6 份相同；message 那份把类改成 public、两个生命周期方法改成 protected，供别的包继承。
 
@@ -403,7 +403,7 @@ utils 仓库的新子项目，第一版 1.0.0，发布方式同 fleet-identity�
 | rag | PostgreSQL 2 例 | 删本地夹具；Python 引擎的 Qdrant 1 个、Neo4j 2 个测试改在 `engine-evaluation` 作业里起容器跑；`engineContractTest` 不动 | 1.6.3 → 1.6.4 |
 | mcp | PostgreSQL 2 例 | 删本地夹具 | 1.5.7 → 1.5.8 |
 | report | PostgreSQL 2 例 | 删本地夹具 | 1.4.7 → 1.4.8 |
-| message | PostgreSQL 13 例（3 类） | 删本地夹具；`manual-rpc` 标签照旧排除 | 1.5.9 → 1.5.10 |
+| message | PostgreSQL 13 例（3 类） | 删本地夹具；`manual-rpc` 标签照旧排除 | 1.5.9 → 1.6.0 |
 | admin-web | — | 删 MinIO 类型（类型定义、存储模型、测试与夹具）；OSS、COS 不动 | 按 admin-web 的规则顺延 |
 | kellen-workspace | — | 迁移工具连 NAS 的那一例退役，连同 `tests/database/MigrationPostgresqlTest.java`；本设计稿与计划 | — |
 
@@ -532,7 +532,7 @@ rag 另外改 `engine-evaluation` 作业：起 Qdrant、Neo4j，跑那 3 个测�
 
   | 仓库 | 至少 |
   |---|---|
-  | utils | PostgreSQL 7、RocketMQ 5、Seata 1、对象存储 1、Keycloak 合约 3 × 2 |
+  | utils | PostgreSQL 5、RocketMQ 5、Seata 1、对象存储 1、Keycloak 合约 3 × 2 |
   | fleet-identity | OpenBao 8 |
   | user | 10 |
   | ai-agent | 2 |
