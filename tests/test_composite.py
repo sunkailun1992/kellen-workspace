@@ -141,6 +141,14 @@ tasks.register('plainJava', JavaExec)
                     identity_source = identity / "src/main/java/fixture"
                     identity_source.mkdir(parents=True)
                     (identity_source / "WorkloadIdentity.java").write_text("package fixture; public class WorkloadIdentity {}\n")
+                    with (path / "settings.gradle").open("a") as stream:
+                        stream.write("include 'fleet-test-support'\n")
+                    test_support = path / "fleet-test-support"
+                    test_support.mkdir()
+                    (test_support / "build.gradle").write_text("plugins { id 'java-library' }\ngroup = 'com'\nversion = '1.0'\n")
+                    test_support_source = test_support / "src/main/java/fixture"
+                    test_support_source.mkdir(parents=True)
+                    (test_support_source / "SharedPostgres.java").write_text("package fixture; public class SharedPostgres {}\n")
             else:
                 (source / "App.java").write_text("package fixture; public class App { Utils u; RpcApi r; }\n")
                 with (path / "build.gradle").open("a") as f:
@@ -251,6 +259,31 @@ tasks.register('assertIdentityWorkspace') {
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('VERIFIED fleet-identity source subproject', result.stdout)
         self.assertTrue((self.root / 'utils/fleet-identity/build/classes/java/main/fixture/WorkloadIdentity.class').is_file())
+
+    def test_fleet_test_support_uses_utils_subproject_without_maven_local(self):
+        """容器集成测试：各服务的 integrationTest 按坐标依赖 com:fleet-test-support，组合构建要换成 utils 的子项目（CI 里没有私服可拉）。"""
+        self.create_builds()
+        (self.root / "gateway/src/main/java/fixture/GatewayContainers.java").write_text(
+            "package fixture; public class GatewayContainers { SharedPostgres postgres; }\n")
+        with (self.root / "gateway/build.gradle").open("a") as stream:
+            stream.write("""
+dependencies {
+    implementation 'com:fleet-test-support:999.0'
+}
+tasks.register('assertTestSupportWorkspace') {
+    doLast {
+        def dependency = configurations.compileClasspath.incoming.resolutionResult.allDependencies
+                .find { it.requested.displayName == 'com:fleet-test-support:999.0' }
+        assert dependency.selected.id instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier
+        assert dependency.selected.id.projectPath == ':fleet-test-support'
+        println 'VERIFIED fleet-test-support source subproject'
+    }
+}
+""")
+        result = self.gradle(':gateway:compileJava', ':gateway:assertTestSupportWorkspace')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('VERIFIED fleet-test-support source subproject', result.stdout)
+        self.assertTrue((self.root / 'utils/fleet-test-support/build/classes/java/main/fixture/SharedPostgres.class').is_file())
 
     def test_traffic_canary_uses_utils_subproject_without_maven_local(self):
         self.create_builds()
