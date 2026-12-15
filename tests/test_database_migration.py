@@ -1,4 +1,4 @@
-"""默认使用临时合成数据；显式 NAS 测试变量只启用专用隔离库回归。"""
+"""只用临时合成数据与合成 JDBC 连接，不连数据库；连 NAS 隔离库的往返回归已于 2026-12-15 退役。"""
 import importlib.util
 import json
 import os
@@ -47,26 +47,3 @@ class MigrationLauncherTest(unittest.TestCase):
             result = subprocess.run([str(java), "-cp", temp + os.pathsep + cp, "MigrationContractTest"], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(first["canonical_probe"], json.loads(result.stdout)["canonical_probe"])
-
-    @unittest.skipUnless(os.environ.get("FLEET_PG_TEST_URL"), "NAS isolated PostgreSQL fixture requires explicit private environment")
-    def test_nas_postgresql_roundtrip(self):
-        spec = importlib.util.spec_from_file_location("database_migration_launcher", LAUNCHER)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        cp, java, javac = module.build_runtime()
-        with tempfile.TemporaryDirectory() as temp:
-            compiled = subprocess.run([str(javac), "--release", "21", "-cp", cp, "-d", temp,
-                                       str(ROOT / "tests/database/MigrationPostgresqlTest.java")], capture_output=True, text=True)
-            self.assertEqual(compiled.returncode, 0, compiled.stderr)
-            result = subprocess.run([str(java), "-cp", temp + os.pathsep + cp, "MigrationPostgresqlTest"],
-                                    capture_output=True, text=True, env=module.java_environment())
-            # 真实 JDBC 失败只显示工具固定 JSON，绝不透传驱动原文。
-            report = json.loads(result.stdout)
-            self.assertEqual(result.returncode, 0, report)
-            self.assertEqual(report["status"], "verified")
-            self.assertEqual(report["tests"], 6)
-            self.assertTrue(report["schema_cleaned"])
-
-
-if __name__ == "__main__":
-    unittest.main()
