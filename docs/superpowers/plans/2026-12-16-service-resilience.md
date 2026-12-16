@@ -523,7 +523,8 @@ final class DubboCalls {                                  // 前三个从 Consum
 | 名称 | 断言 |
 |---|---|
 | `aFrozenProviderFailsFastAndRecoversByItself` | 代理 `pause()`，超时 300 毫秒的调用 5 次都等满；第 6 次 50 毫秒内被拒；`resume()` 后，打开时长一过就恢复成功 |
-| `aTwoSecondRestartIsWaitedOut` | 代理 `refuse()` 2 秒再 `accept()`，期间发起的调用（超时 5 秒）成功返回，`open` 为 0 |
+| `aRestartBackBeforeTheFirstReconnectIsWaitedOut` | 代理 `refuse()`，连接断开后发起调用（超时 5 秒），在 Dubbo 第一次重连前 `accept()`：调用成功返回，`open` 为 0 |
+| `aTwoSecondRestartOutlastsTheCallWithoutOpening` | 代理 `refuse()` 2 秒再 `accept()`：Dubbo 3.3.7 下一次重连要等约 60 秒，期间发起的调用（超时 5 秒）到截止时间以“没有可用提供方”失败，只记 1 次失败，`open` 为 0。原为 `aTwoSecondRestartIsWaitedOut`（调用成功），12-16 16:10 维护者定按实际行为改写，快速重连另立项 |
 
 - [ ] **Step 4: 运行，确认失败**
 
@@ -1544,7 +1545,7 @@ Expected：39 行全部通过。
 |---|---|
 | 1 依赖卡住后快速失败、自动恢复 | Task 3、4；Step 3 |
 | 2 灰度与稳定分开 | Task 4 `canaryAndStableAreSeparate`、Task 6 `anOpenCanaryLeavesStableAlone` |
-| 3 提供方重启 2 秒 | Task 4 `aTwoSecondRestartIsWaitedOut` |
+| 3 提供方重启 2 秒 | Task 4 `aRestartBackBeforeTheFirstReconnectIsWaitedOut`、`aTwoSecondRestartOutlastsTheCallWithoutOpening`（按 12-16 16:10 的决定） |
 | 4 第 33 个请求被拒 | Task 5 `theThirtyThirdCallerIsRefusedOnceAndQuickly` |
 | 5 业务异常、拒绝和 500 不打开 | Task 4、Task 6 |
 | 6 网关 504、503、上传时也能恢复 | Task 19；Step 3 |
