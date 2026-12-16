@@ -947,16 +947,16 @@ Expected：全部 PASS。`promtool` 的两条要 Docker，到 Task 12 的 `Obser
 
 ### Task 11a: Dubbo 提供方：出口异常整形
 
-> 设计补充 `docs/superpowers/specs/2026-12-16-provider-exception-transport-design.md`，维护者 2026-12-17 00:59 批准。排在 Task 12 前面，2.5.0 的文档一并覆盖，版本号不另升。
+> 设计补充 `docs/superpowers/specs/2026-12-16-provider-exception-transport-design.md`，维护者 2026-12-17 00:59 批准。排在 Task 12 前面，2.5.0 的文档一并覆盖，版本号不另升。实施中另加 `ProviderTraceContextCapture`（日志的 trace_id，12-17 卡片待确认），全新审稿后补兜底与边界，见设计补充开头的“实施后修订”。
 
 **Files:**
-- Create: `utils/src/main/java/com/kellen/config/dubbo/ProviderExceptionFilter.java`、`utils/src/main/java/com/kellen/config/dubbo/ExceptionFilterExclusion.java`
-- Modify: `utils/src/main/resources/META-INF/dubbo/org.apache.dubbo.rpc.Filter`（加 `kellenProviderException`）、`utils/src/main/resources/META-INF/dubbo/org.apache.dubbo.config.ConfigPostProcessor`（加 `kellenExceptionFilterExclusion`）、`utils/src/main/resources/security/serialize.allowlist`（注释）、`utils/docs/ai-coding/RPC_API_CODING_SPEC.md`
-- Test: `utils/src/test/java/com/kellen/config/dubbo/{ProviderExceptionFilterTest,ExceptionFilterExclusionTest,ProviderExceptionTripleIntegrationTest}.java`
+- Create: `utils/src/main/java/com/kellen/config/dubbo/ProviderExceptionFilter.java`、`utils/src/main/java/com/kellen/config/dubbo/ExceptionFilterExclusion.java`、`utils/src/main/java/com/kellen/config/dubbo/ProviderTraceContextCapture.java`
+- Modify: `utils/src/main/resources/META-INF/dubbo/org.apache.dubbo.rpc.Filter`（加 `kellenProviderException`、`kellenProviderTraceContextCapture`）、`utils/src/main/resources/META-INF/dubbo/org.apache.dubbo.config.ConfigPostProcessor`（加 `kellenExceptionFilterExclusion`）、`utils/src/main/resources/security/serialize.allowlist`（注释）、`utils/src/main/java/com/kellen/config/dubbo/ProviderLimitFilter.java`（审稿意见：下一层偷偷抛出受检异常时也还名额）、`utils/docs/ai-coding/{RPC_API_CODING_SPEC,UTILS_TOOL_CATALOG}.md`、`utils/README.md`、`utils/ops/github-dev/observability/agent-extension/README.md`（升级 agent 时核对过滤器顺序）
+- Test: `utils/src/test/java/com/kellen/config/dubbo/{ProviderExceptionFilterTest,ExceptionFilterExclusionTest,ProviderExceptionTripleIntegrationTest,ProviderLimitFilterTest}.java`；`ConsumerRetryTripleIntegrationTest` 的业务异常不重试一例，调用方收到的改成那句固定的话
 
 **Interfaces:**
-- Consumes：`TriRpcStatus.limitSizeTo1KB`；`SecurityPropagationExclusion.append`。
-- Produces：`@Activate(group = CommonConstants.PROVIDER, order = -200_000) public class ProviderExceptionFilter implements Filter`；`@Activate public class ExceptionFilterExclusion implements ConfigPostProcessor`，给每个 `ServiceConfig` 的 `filter` 追加 `-exception`，引用不动。
+- Consumes：`TriRpcStatus.limitSizeTo1KB`；`SecurityPropagationExclusion.append`；OTel API 的 `Context`、`Scope`。
+- Produces：`@Activate(group = CommonConstants.PROVIDER, order = -200_000) public class ProviderExceptionFilter implements Filter`；`@Activate public class ExceptionFilterExclusion implements ConfigPostProcessor`，给每个 `ServiceConfig` 的 `filter` 追加 `-exception`，引用不动；`@Activate(group = CommonConstants.PROVIDER, order = 0) public class ProviderTraceContextCapture implements Filter`，在 agent 的服务端 span 里把 `Context.current()` 存进这次调用的属性，`ProviderExceptionFilter` 记日志时恢复。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -971,14 +971,20 @@ Expected：全部 PASS。`promtool` 的两条要 Docker，到 Task 12 的 `Obser
 | `allThreePathsAreShaped` | 里层同步抛出、结果里带异常、结果以 `CompletionException` 完成：三种都整形；第三种变成正常完成 |
 | `theShapesSerializeUnderStrict` | 三种形状用 Dubbo 的 hessian2 在 STRICT 下都能序列化；没整形的 `NoSuchElementException` 作对照，序列化报错 |
 | `methodExceptionsAreLoggedOnce` | 方法抛出的：一行 ERROR，带接口、方法和原异常的类与栈；过滤器同步抛出的 `RpcException`：没有 ERROR |
-| `itIsOutermostAndDubbosExceptionFilterIsGone` | 按 `ExceptionFilterExclusion` 处理过的服务配置取提供方链：`ProviderExceptionFilter` 在 `ServiceIdentityFilter` 之前，链里没有 `ExceptionFilter`；调用方链里没有它 |
+| `surprisesAreLoggedOnce` | 里层同步抛出的非 `RpcException`、带原因的 `RpcException`、以异常完成的：各一行 ERROR，后者记剥掉 `CompletionException` 的原因 |
+| `successfulResultsPassThrough` | 正常结果原样返回，不记日志 |
+| `aFailureWhileLoggingStillShapes` | 原异常取消息就抛错（logback 记日志时要取）：三条路仍回固定的话、不以异常完成，日志退一步只记类名；取不到消息的 `RpcException` 也回固定的话 |
+| `aResultThatFailsWhenReadIsStillShaped` | 结果对象一问有没有异常就抛错：完成回调仍正常完成，换成带固定那句话的新结果；普通 `AppResponse` 同样 |
+| `aLaterCompletionLogsTheCallersOwnLabels` | 稍后在别的线程上以异常完成：日志写的是调用进来时线程上的调用方，不是完成它的线程上别的调用的 |
+| `logsCarryTheServerSpan` | 照 agent 的做法在里层开服务端 span：三条路的日志都带这个 span，记完恢复原来的上下文 |
+| `itIsOutermostAndDubbosExceptionFilterIsGone` | 按 `ExceptionFilterExclusion` 处理过的服务配置取提供方链：`ProviderExceptionFilter` 在 Dubbo 的指标里、在 Echo、身份、并发上限、记下上下文、事务令牌外；按顺序值在 agent 的服务端过滤器（−1）外，`ProviderTraceContextCapture` 在它里；链里没有 `ExceptionFilter`；调用方链里两个都没有 |
 
 `ExceptionFilterExclusionTest`：服务原有的 `filter` 配置保留在前面，`-exception` 只加一次；引用的 `filter` 不变。
 
 `ProviderExceptionTripleIntegrationTest`（真实 Triple，提供方和调用方在同一个 JVM，结构照 `ProviderLimitTripleIntegrationTest`）：
 
 ```java
-@ParameterizedTest @EnumSource(Thrown.class)   // 背景表里断连接的 5 种，加 Spring 异常、Error、带原因的状态异常
+@ParameterizedTest @EnumSource(Thrown.class)   // 背景表里断连接的 5 种，加 Spring 异常、Error、取消息就抛错的业务异常、带原因的状态异常
 void aFailingCallLeavesTheOthersOnTheConnectionAlone(Thrown thrown) {
     holdEight();                                                   // 同一连接上 8 个调用停在提供方方法里
     assertThatThrownBy(() -> service.fail(thrown.name())).satisfies(thrown::expectedAtTheCaller);
@@ -998,7 +1004,8 @@ Expected：FAIL，编译报找不到 `ProviderExceptionFilter`。
 
 - 同步抛出：`catch` 后抛整形后的异常。
 - 结果：`AsyncRpcResult` 用 `setResponseFuture(getResponseFuture().handle(...))` 换掉原来的完成阶段：结果里带异常的，就地换成整形后的；以异常完成的，剥掉 `CompletionException`，改成正常完成、结果里带整形后的异常。
-- 日志按设计补充的“日志”一节。
+- 日志按设计补充的“日志”一节；接口、方法与调用方在 `invoke` 里取好；`ProviderTraceContextCapture` 存下的上下文在记日志时恢复。
+- 先整形、后记日志；读原异常、记日志、完成回调各自兜底，完成回调不以异常完成（设计补充“三条路都管”）。
 
 - [ ] **Step 4: 运行，确认通过**
 
@@ -1009,10 +1016,14 @@ Expected：PASS，原有 Dubbo 用例（含 `ProviderLimitTripleIntegrationTest`
 
 - `RPC_API_CODING_SPEC.md`：提供方抛出的异常过 utils 的出口整形，调用方只拿到 `RpcException`（码和消息）、状态异常（码和描述）或一句固定的 `RuntimeException`；原异常的类、消息、原因和栈只记在提供方日志。要让调用方区分的失败，用返回值里的字段或 `RpcException` 的码表达，不靠异常类型和消息。
 - 白名单注释补一句：提供方出口只发这三类异常。
+- RPC 规范再补：只管经过提供方过滤器链的异常（链外的错、流式调用的 `onError` 不在内，injvm 同样整形）；`RpcException` 的消息原样发出，不要拼进别的异常。
+- README（2.5.0 一节与回滚）、`UTILS_TOOL_CATALOG.md` 三个类；agent 扩展的 README 写升级 agent 时怎么核对它的 Dubbo 服务端过滤器顺序。
 
 - [ ] **Step 6: 提交**
 
 `fix(dubbo): 提供方出口统一整形异常，替换 Dubbo 的 ExceptionFilter，传不出去的异常不再断连接`
+
+全新审稿后另一个提交：`fix(dubbo): 审稿意见：整形与记日志自己出错也回固定的话，后完成的调用记对调用方，并发上限名额不漏`
 
 ### Task 12: utils 收尾：文档、版本、三连绿、合入、发布
 
