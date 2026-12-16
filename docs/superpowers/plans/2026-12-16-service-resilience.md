@@ -269,7 +269,7 @@ Expected：FAIL，编译报找不到 `ResilienceSettings`。
 
 - [ ] **Step 4: 实现三个类**
 
-用 Spring Boot 的 `Binder` 绑定前缀 `fleet.resilience`。`unknownKeys` 用 `NoUnboundElementsBindHandler` 找出没绑上的键名；测试不过就改成自己遍历属性源比对键名，接口不变。
+用 Spring Boot 的 `Binder` 绑定前缀 `fleet.resilience`。`unknownKeys` 用 `NoUnboundElementsBindHandler` 找出没绑上的键名。写计划时用 Spring Boot 4.1.3 的包试过：拼错的键能点名，`targets: {}` 和带点的目标名不会误报，没加引号的 `off` 读成 `OFF`。
 
 - [ ] **Step 5: 运行，确认通过**
 
