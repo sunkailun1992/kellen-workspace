@@ -12,7 +12,7 @@
 
 **Tech Stack:** Java 21、Gradle 9.9.1、Spring Boot 4.1.3、Spring Cloud 2025.1.5（网关 5.0.5、Resilience4j 2.3.0）、Spring Security 7.1.3、Dubbo 3.3.7、Redisson 4.8.0、Reactor、Micrometer、Testcontainers 2.0.5（含 `testcontainers-toxiproxy`）、MockWebServer、promtool 3.16.0。
 
-**Spec:** `docs/superpowers/specs/2026-12-15-service-resilience-design.md`，维护者 2026-12-16 10:45 批准。数值以设计稿为准；本计划补充的见下一节。
+**Spec:** `docs/superpowers/specs/2026-12-15-service-resilience-design.md`，维护者 2026-12-16 10:45 批准。数值以设计稿为准；本计划补充的见下一节。设计补充 `docs/superpowers/specs/2026-12-16-provider-exception-transport-design.md`（提供方异常的出口整形），维护者 2026-12-17 00:59 批准，对应 Task 11a。
 
 **批准：** 维护者 2026-12-16 13:52 批准。执行方式：每个仓库一个线程，用 superpowers:executing-plans 从头做到尾；合入前派一个没参与过的审稿者看整个分支。
 
@@ -145,6 +145,7 @@
 3. **浏览器收得慢**：对话流的心跳不能在内存里越积越多，文字不能丢、不能乱序。Task 7 的 `aSlowReaderLosesBeatsButNoText`。
 4. **同一路径、不同方法**：`GET /api/rag/documents` 是文档列表，不能跟着 `POST` 上传用 590 秒。Task 19 的 `getOnAnUploadPathUsesTheDefaultTimeout`。
 5. **统一出错处理改掉了不该改的响应**：灰度没有实例的 503、身份不符的 502、上游自己回的 5xx。期望：原样不变。Task 19 的 `upstreamErrorsPassThroughAndNeverOpen`，加上两个现有用例保持不改。
+6. **提供方的异常传给调用方**：业务异常的原消息、原类名和栈不应出现在调用方收到的异常里；`RESOURCE_EXHAUSTED` 穿过一跳后调用方仍判为“过载”、不重试；一个调用出错不连累同一连接上的其他调用。Task 11a 的 `businessExceptionsBecomeOneFixedSentence`、`aFailingCallLeavesTheOthersOnTheConnectionAlone`。
 
 ---
 
@@ -942,6 +943,75 @@ Expected：全部 PASS。`promtool` 的两条要 Docker，到 Task 12 的 `Obser
 - [ ] **Step 7: 提交**
 
 `feat(ops): 熔断开关、Redis 与网关超时的模板，三条告警和看板一行`
+
+### Task 11a: Dubbo 提供方：出口异常整形
+
+> 设计补充 `docs/superpowers/specs/2026-12-16-provider-exception-transport-design.md`，维护者 2026-12-17 00:59 批准。排在 Task 12 前面，2.5.0 的文档一并覆盖，版本号不另升。
+
+**Files:**
+- Create: `utils/src/main/java/com/kellen/config/dubbo/ProviderExceptionFilter.java`、`utils/src/main/java/com/kellen/config/dubbo/ExceptionFilterExclusion.java`
+- Modify: `utils/src/main/resources/META-INF/dubbo/org.apache.dubbo.rpc.Filter`（加 `kellenProviderException`）、`utils/src/main/resources/META-INF/dubbo/org.apache.dubbo.config.ConfigPostProcessor`（加 `kellenExceptionFilterExclusion`）、`utils/src/main/resources/security/serialize.allowlist`（注释）、`utils/docs/ai-coding/RPC_API_CODING_SPEC.md`
+- Test: `utils/src/test/java/com/kellen/config/dubbo/{ProviderExceptionFilterTest,ExceptionFilterExclusionTest,ProviderExceptionTripleIntegrationTest}.java`
+
+**Interfaces:**
+- Consumes：`TriRpcStatus.limitSizeTo1KB`；`SecurityPropagationExclusion.append`。
+- Produces：`@Activate(group = CommonConstants.PROVIDER, order = -200_000) public class ProviderExceptionFilter implements Filter`；`@Activate public class ExceptionFilterExclusion implements ConfigPostProcessor`，给每个 `ServiceConfig` 的 `filter` 追加 `-exception`，引用不动。
+
+- [ ] **Step 1: 写失败的测试**
+
+`ProviderExceptionFilterTest`：
+
+| 名称 | 断言 |
+|---|---|
+| `businessExceptionsBecomeOneFixedSentence` | 方法抛 `NoSuchElementException("row-42")`：结果里的异常恰好是 `RuntimeException`，消息是 `Internal error processing RetryProbeService#read`，不含 `row-42`；没有原因、没有被抑制的异常，栈为空 |
+| `statusKeepsItsCodeAndDescription` | `RESOURCE_EXHAUSTED` 状态异常带一个原因：整形后同码、同描述，没有原因 |
+| `rpcExceptionKeepsItsCode` | `FORBIDDEN` 的 `RpcException`，原因是 `ExecutionException`：整形后恰好是 `RpcException`，同码、同消息，没有原因 |
+| `longMessagesAreCut` | 5,000 字的描述截到 1,024 字 |
+| `allThreePathsAreShaped` | 里层同步抛出、结果里带异常、结果以 `CompletionException` 完成：三种都整形；第三种变成正常完成 |
+| `theShapesSerializeUnderStrict` | 三种形状用 Dubbo 的 hessian2 在 STRICT 下都能序列化；没整形的 `NoSuchElementException` 作对照，序列化报错 |
+| `methodExceptionsAreLoggedOnce` | 方法抛出的：一行 ERROR，带接口、方法和原异常的类与栈；过滤器同步抛出的 `RpcException`：没有 ERROR |
+| `itIsOutermostAndDubbosExceptionFilterIsGone` | 按 `ExceptionFilterExclusion` 处理过的服务配置取提供方链：`ProviderExceptionFilter` 在 `ServiceIdentityFilter` 之前，链里没有 `ExceptionFilter`；调用方链里没有它 |
+
+`ExceptionFilterExclusionTest`：服务原有的 `filter` 配置保留在前面，`-exception` 只加一次；引用的 `filter` 不变。
+
+`ProviderExceptionTripleIntegrationTest`（真实 Triple，提供方和调用方在同一个 JVM，结构照 `ProviderLimitTripleIntegrationTest`）：
+
+```java
+@ParameterizedTest @EnumSource(Thrown.class)   // 背景表里断连接的 5 种，加 Spring 异常、Error、带原因的状态异常
+void aFailingCallLeavesTheOthersOnTheConnectionAlone(Thrown thrown) {
+    holdEight();                                                   // 同一连接上 8 个调用停在提供方方法里
+    assertThatThrownBy(() -> service.fail(thrown.name())).satisfies(thrown::expectedAtTheCaller);
+    release();
+    assertThat(heldResults()).containsOnly("held");                // 改之前：NoSuchElementException 等 5 种，8 个都 CANCELLED
+}
+```
+
+`expectedAtTheCaller`：业务异常与 `Error` 是恰好 `RuntimeException`、消息固定、不含原消息；`RpcException` 同码；状态异常仍被 `DubboFailureClassifier` 判为 `OVERLOADED`。
+
+- [ ] **Step 2: 运行，确认失败**
+
+Run：`./gradlew :test --tests '*ProviderException*' --tests '*ExceptionFilterExclusion*'`
+Expected：FAIL，编译报找不到 `ProviderExceptionFilter`。
+
+- [ ] **Step 3: 实现**
+
+- 同步抛出：`catch` 后抛整形后的异常。
+- 结果：`AsyncRpcResult` 用 `setResponseFuture(getResponseFuture().handle(...))` 换掉原来的完成阶段：结果里带异常的，就地换成整形后的；以异常完成的，剥掉 `CompletionException`，改成正常完成、结果里带整形后的异常。
+- 日志按设计补充的“日志”一节。
+
+- [ ] **Step 4: 运行，确认通过**
+
+Run：`./gradlew :test --tests 'com.kellen.config.dubbo.*'`
+Expected：PASS，原有 Dubbo 用例（含 `ProviderLimitTripleIntegrationTest`）照常通过。
+
+- [ ] **Step 5: 文档**
+
+- `RPC_API_CODING_SPEC.md`：提供方抛出的异常过 utils 的出口整形，调用方只拿到 `RpcException`（码和消息）、状态异常（码和描述）或一句固定的 `RuntimeException`；原异常的类、消息、原因和栈只记在提供方日志。要让调用方区分的失败，用返回值里的字段或 `RpcException` 的码表达，不靠异常类型和消息。
+- 白名单注释补一句：提供方出口只发这三类异常。
+
+- [ ] **Step 6: 提交**
+
+`fix(dubbo): 提供方出口统一整形异常，替换 Dubbo 的 ExceptionFilter，传不出去的异常不再断连接`
 
 ### Task 12: utils 收尾：文档、版本、三连绿、合入、发布
 
