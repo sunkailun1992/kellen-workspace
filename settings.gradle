@@ -44,6 +44,8 @@ javaRepositories.each { repo ->
                     substitute module('com:fleet-identity') using project(':fleet-identity')
                     // 容器集成测试支撑：各服务的 integrationTest 套件按坐标依赖它
                     substitute module('com:fleet-test-support') using project(':fleet-test-support')
+                    // 服务韧性：熔断与并发上限的核心；utils 以 api 带上它，网关不经 utils、按坐标直接依赖它
+                    substitute module('com:fleet-resilience') using project(':fleet-resilience')
                 }
             }
         }

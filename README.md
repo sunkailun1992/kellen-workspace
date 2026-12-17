@@ -210,7 +210,7 @@ IDE元数据使用标准库的受限Expat解析入口：拒绝DTD、自定义/�
 
 ## 本地依赖与独立发布
 
-根composite只将个人项目的`com:utils`和`com:rpc-api`依赖替换为本地源码，方便跨项目修改和编译。`com.kellen:utils`及`com.kellen:rpc-api`不在替换范围内。
+根composite只将个人项目的`com:utils`和`com:rpc-api`，以及utils的子制品`com:fleet-observability`、`com:traffic-canary`、`com:fleet-identity`、`com:fleet-test-support`、`com:fleet-resilience`的依赖替换为本地源码，方便跨项目修改和编译。`com.kellen:utils`及`com.kellen:rpc-api`不在替换范围内。
 
 子仓的固定远端Maven依赖版本、制品坐标、单仓CI和发布流程保持原样。离开总工作区单独构建时，仍按子仓现有方式解析依赖；总仓不负责发布本地库到远端仓库。
 

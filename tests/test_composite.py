@@ -149,6 +149,14 @@ tasks.register('plainJava', JavaExec)
                     test_support_source = test_support / "src/main/java/fixture"
                     test_support_source.mkdir(parents=True)
                     (test_support_source / "SharedPostgres.java").write_text("package fixture; public class SharedPostgres {}\n")
+                    with (path / "settings.gradle").open("a") as stream:
+                        stream.write("include 'fleet-resilience'\n")
+                    resilience = path / "fleet-resilience"
+                    resilience.mkdir()
+                    (resilience / "build.gradle").write_text("plugins { id 'java-library' }\ngroup = 'com'\nversion = '1.0'\n")
+                    resilience_source = resilience / "src/main/java/fixture"
+                    resilience_source.mkdir(parents=True)
+                    (resilience_source / "FleetResilience.java").write_text("package fixture; public class FleetResilience {}\n")
             else:
                 (source / "App.java").write_text("package fixture; public class App { Utils u; RpcApi r; }\n")
                 with (path / "build.gradle").open("a") as f:
@@ -284,6 +292,31 @@ tasks.register('assertTestSupportWorkspace') {
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('VERIFIED fleet-test-support source subproject', result.stdout)
         self.assertTrue((self.root / 'utils/fleet-test-support/build/classes/java/main/fixture/SharedPostgres.class').is_file())
+
+    def test_fleet_resilience_uses_utils_subproject_without_maven_local(self):
+        """服务韧性：网关不经 utils、按坐标直接依赖 com:fleet-resilience，组合构建要换成 utils 的子项目（CI 里没有私服可拉）。"""
+        self.create_builds()
+        (self.root / "gateway/src/main/java/fixture/GatewayBreaker.java").write_text(
+            "package fixture; public class GatewayBreaker { FleetResilience resilience; }\n")
+        with (self.root / "gateway/build.gradle").open("a") as stream:
+            stream.write("""
+dependencies {
+    implementation 'com:fleet-resilience:999.0'
+}
+tasks.register('assertResilienceWorkspace') {
+    doLast {
+        def dependency = configurations.compileClasspath.incoming.resolutionResult.allDependencies
+                .find { it.requested.displayName == 'com:fleet-resilience:999.0' }
+        assert dependency.selected.id instanceof org.gradle.api.artifacts.component.ProjectComponentIdentifier
+        assert dependency.selected.id.projectPath == ':fleet-resilience'
+        println 'VERIFIED fleet-resilience source subproject'
+    }
+}
+""")
+        result = self.gradle(':gateway:compileJava', ':gateway:assertResilienceWorkspace')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('VERIFIED fleet-resilience source subproject', result.stdout)
+        self.assertTrue((self.root / 'utils/fleet-resilience/build/classes/java/main/fixture/FleetResilience.class').is_file())
 
     def test_traffic_canary_uses_utils_subproject_without_maven_local(self):
         self.create_builds()
