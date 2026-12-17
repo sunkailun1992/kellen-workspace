@@ -970,7 +970,7 @@ Expected：全部 PASS。`promtool` 的两条要 Docker，到 Task 12 的 `Obser
 | `longMessagesAreCut` | 5,000 字的描述截到 1,024 字 |
 | `allThreePathsAreShaped` | 里层同步抛出、结果里带异常、结果以 `CompletionException` 完成：三种都整形；第三种变成正常完成 |
 | `theShapesSerializeUnderStrict` | 三种形状用 Dubbo 的 hessian2 在 STRICT 下都能序列化；没整形的 `NoSuchElementException` 作对照，序列化报错 |
-| `methodExceptionsAreLoggedOnce` | 方法抛出的：一行 ERROR，带接口、方法和原异常的类与栈；过滤器同步抛出的 `RpcException`：没有 ERROR |
+| `methodExceptionsAreLoggedOnce` | 方法抛出的：一行 ERROR，带接口、方法和原异常的类与栈；过滤器同步抛出的、不带原因的 `RpcException`：没有 ERROR |
 | `surprisesAreLoggedOnce` | 里层同步抛出的非 `RpcException`、带原因的 `RpcException`、以异常完成的：各一行 ERROR，后者记剥掉 `CompletionException` 的原因 |
 | `successfulResultsPassThrough` | 正常结果原样返回，不记日志 |
 | `aFailureWhileLoggingStillShapes` | 原异常取消息就抛错（logback 记日志时要取）：三条路仍回固定的话、不以异常完成，日志退一步只记类名；取不到消息的 `RpcException` 也回固定的话 |
@@ -1091,12 +1091,12 @@ Expected：先是四个 404，再 `rc=0`，再四个 `READBACK OK`。重试撞�
 
 - [ ] **Step 2: 运行，确认失败**
 
-Run：`cd $WT/kellen-workspace && python3 -m unittest tests.test_composite -v`
+Run：`cd $WT/kellen-workspace && WORKSPACE_GRADLE_TESTS=1 python3 -m unittest tests.test_composite -v`（不带这个变量，用到 Gradle 的用例会整批跳过）
 Expected：新用例 FAIL，其余 ok。
 
 - [ ] **Step 3: 加替换、日志行和 README**
 
-Run：`python3 -m unittest discover -s tests > $TW/logs/ws.log 2>&1; echo rc=$?`
+Run：`WORKSPACE_GRADLE_TESTS=1 python3 -m unittest discover -s tests > $TW/logs/ws.log 2>&1; echo rc=$?`
 Expected：`rc=0`。
 
 - [ ] **Step 4: 提交、合入、读回 CI**

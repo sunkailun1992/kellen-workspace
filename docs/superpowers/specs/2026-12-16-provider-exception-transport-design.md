@@ -8,6 +8,7 @@
   - 12-17 09:23 维护者在选择框里选了“加小过滤器记下 span 上下文”：整形处的日志靠 `ProviderTraceContextCapture` 带 trace_id（“放在哪”与“我定的”第 6 条）。
 - 提交前核对（12-17）：对照 Dubbo 3.3.7 源码，“日志”一节补写受检异常和声明过的异常也记，“已知边界”第 3 条补上指标过滤器，新增第 9 至 11 条。方案、三种形状和测试不变。
 - 实施后修订（12-17）：实施中发现服务端 span 由 OTel agent 的 Dubbo 过滤器（顺序 −1）开，在整形里面，Dubbo 自己的链路观测在 Micrometer 1.17.3 上不生效，原稿“记日志时带得上 trace_id”不成立；另加记下上下文的过滤器（“放在哪”），维护者 12-17 09:23 在选择框确认。全新审稿后：补整形与记日志自己出错的兜底（“三条路都管”），调用方在调用进来时取好（“日志”），承诺收窄到经过提供方过滤器链的异常；“已知边界”第 2、5、8、11 条改正，新增第 12 至 15 条；“我定的”第 1 条的理由改正，新增第 6 条。三种形状不变。
+- 合入前修订（12-17）：全新审稿者对照 Dubbo 3.3.7、Spring Boot 4.1.3 和 utils `3096526` 核对，改正几处与代码不符的说法：哪些 `RpcException` 记日志（“日志”）、Dubbo 自动信任的范围（“已知边界”第 4 条）、不叠加的理由（“我定的”第 1 条）、浏览器看到的文案、`ClassCastException` 在白名单里、Boot 的属性名。方案、三种形状和代码不变。
 
 ## 结论
 
@@ -36,14 +37,14 @@ Triple 用 Java 接口时，提供方抛出的异常会整个用 hessian2 序列
 
 Dubbo 3.3.7 的缺省白名单里，常见的运行时异常有一半不在：
 
-- 不在：`ClassCastException`、`ArithmeticException`、`ArrayIndexOutOfBoundsException`、`UnsupportedOperationException`、`ConcurrentModificationException`、`NoSuchElementException`、`DateTimeException`、`UncheckedIOException`、`ExecutionException`、`CompletionException`、`TimeoutException`。
-- 在：`RuntimeException`、`NullPointerException`、`IllegalStateException`、`IllegalArgumentException`、`NumberFormatException`。
+- 不在：`ArithmeticException`、`ArrayIndexOutOfBoundsException`、`UnsupportedOperationException`、`ConcurrentModificationException`、`NoSuchElementException`、`DateTimeException`、`UncheckedIOException`、`ExecutionException`、`CompletionException`、`TimeoutException`。
+- 在：`RuntimeException`、`NullPointerException`、`IllegalStateException`、`IllegalArgumentException`、`NumberFormatException`。`ClassCastException` 也放行：白名单按类名前缀匹配，`java.lang.Class` 那一条覆盖了它。
 
 所以提供方里一句空结果的 `Optional.get()`，就会让同一连接上的其他调用一起失败。这些失败属于“发出后断开”：会计入熔断，幂等方法还会重试。一个业务缺陷就可能把整个接口的熔断打开，这正是本轮要防的连锁反应。
 
 Dubbo 自带的 `ExceptionFilter` 本来就是为了“避免调用方反序列化出问题”：把业务异常包成 `RuntimeException`，原异常转成字符串放进消息。但它写在 STRICT 白名单之前，`java.*`、`javax.*`、`jakarta.*` 开头的异常和 `RpcException` 原样放过，原因链和被抑制的异常也不管。它还把整段栈发给了调用方。
 
-现在没有哪个提供方方法里再调 Dubbo（user、rag、ai-memory 只提供，message、ai、ai-agent 只调用），所以“下游失败转出来”这一行暂时碰不到。其余几行随时可能碰到。
+现在没有哪个提供方方法里再调 Dubbo（user、rag、ai-memory 只提供，message、ai、ai-agent 只调用），所以“下游失败转出来”这一行暂时碰不到。rag、ai-memory 的事务令牌过滤器会经 Dubbo 向 user 取业务上下文，取不到时它自己换成不带原因的 `FORBIDDEN`，也碰不到。其余几行随时可能碰到。
 
 ## 目标
 
@@ -100,8 +101,8 @@ Dubbo 自带的 `ExceptionFilter` 本来就是为了“避免调用方反序列�
 ### 日志
 
 - 方法抛出的（第 2 条路），一律 ERROR 记一次，带完整原因链，写明接口、方法和调用方应用名。`ExceptionFilter` 原来记的这里都记；它不记受检异常和方法签名里声明的异常，因为那些原样发给调用方，现在也换成固定的话，所以也记。服务群的接口都没有声明异常。结构化日志的 `error_type` 是原异常的类，trace_id 与调用方是同一条链路。
-- 过滤器同步抛出的 `RpcException`（第 1 条路）是有意的拒绝，各自已有指标或日志，这里不再记。以前 `ExceptionFilter` 会把它里面的过滤器（事务令牌）的拒绝记成 ERROR。
-- 其他意外，即过滤器抛出的非 `RpcException` 和第 3 条路，ERROR 记一次。
+- 过滤器同步抛出的、不带原因的 `RpcException`（第 1 条路）是有意的拒绝，各自已有指标或日志，这里不再记。以前 `ExceptionFilter` 会把它里面的过滤器（事务令牌）的拒绝记成 ERROR。
+- 其他意外，即过滤器抛出的非 `RpcException`、带原因的 `RpcException`（例如 Dubbo 调用方法本身失败）和第 3 条路，ERROR 记一次。
 - 接口、方法与调用方在调用进来时取好：稍后才完成的结果在完成它的线程上记日志，那时线程上的 Dubbo 服务上下文是别的调用的。
 
 ### 熔断、重试的判法不变
@@ -117,7 +118,7 @@ Dubbo 自带的 `ExceptionFilter` 本来就是为了“避免调用方反序列�
 | ai 调 rag 检索 | 记一行 WARN，带异常的简单类名：JDK 异常是原类名，其余已是 `RuntimeException` | 都是 `RuntimeException` |
 | ai-agent 调 ai-memory 召回 | 记一行 WARN，带异常消息，有时是整段栈 | 一句固定的话 |
 | utils 取业务上下文 | 按 `RuntimeException` 处理 | 不变 |
-| 经 utils 统一出错处理回给浏览器的（如 message 的 RPC 测试接口） | 非 `RpcException` 回 500 固定文案，`RpcException` 回 RPC 服务错误的固定文案 | 不变 |
+| 经 utils 统一出错处理回给浏览器的（如 message 的 RPC 测试接口） | 都回 500 固定文案；`ApiExceptionHandler` 认的 `RpcException` 是 utils 自己的同名类，Dubbo 的走兜底 | 不变 |
 
 ### 不加开关
 
@@ -139,7 +140,7 @@ Dubbo 自带的 `ExceptionFilter` 本来就是为了“避免调用方反序列�
 1. 调用方看到的信息变少，排查按 trace_id 查提供方日志。结构化日志只采集 `error_type` 等固定字段，完整的栈在提供方的控制台输出里。
 2. agent 的服务端 span 在整形里面，看到的是原异常；服务群的 agent 配置不发异常事件，span 只留错误状态。原异常的类与栈在同一 trace_id 的 ERROR 日志里。
 3. Dubbo 最外层的几个过滤器（上下文、性能剖析、链路观测、指标）在整形之外。它们正常不抛异常。
-4. 返回值序列化不了，只坏这一个调用（调用方收到 `UNKNOWN`），不断连接。rpc-api 的接口和 DTO 都在 `com.kellen.rpc` 下，Dubbo 按接口包名的前三段自动信任。
+4. 返回值序列化不了，只坏这一个调用（调用方收到 `UNKNOWN`），不断连接。Dubbo 只自动信任从接口签名走得到的类（参数、返回值、泛型、父类、字段；`trustSerializeClassLevel` 缺省不截短类名，服务群没有设过）。rpc-api 现在的 DTO 都走得到；以后要返回签名里没有的子类，先登记白名单。
 5. 提供方方法里转出来的下游 `RpcException` 与状态异常都保留码。下游的“过载”原样穿过一跳是设计稿要的；但下游的超时、断线（`UNAVAILABLE`、`CANCELLED`）也会被上游算成这个提供方的：计入熔断，断线类对幂等方法还会重试。现在没有提供方方法再调 Dubbo，碰不到；以后有了，转出前换成本服务自己的码。
 6. 混合版本：状态异常要 utils 2.5.0 白名单里的那一行，老版本的调用方解不开（Task 5 已列）。整形不新造状态异常，只原样转发已有的。
 7. Dubbo“编码失败写两遍结尾、断整条连接”本身没修，只是不再触发。
@@ -154,7 +155,7 @@ Dubbo 自带的 `ExceptionFilter` 本来就是为了“避免调用方反序列�
 
 ## 我定的，审阅时请看
 
-1. 替换 `ExceptionFilter`，不叠加。它的两件事都在过滤器回调里做，回调在整条链返回之后才执行：叠加时它看到的已是整形后的异常，每个都再记一行 ERROR，记的是没有原异常的内容；同步抛出的（`onError`）不分有意无意都记，身份校验、并发上限的拒绝也成了 ERROR。
+1. 替换 `ExceptionFilter`，不叠加。它的两件事都在过滤器回调里做，回调在整条链返回之后才执行：叠加时它看到的已是整形后的异常，每个都再记一行 ERROR，记的是没有原异常的内容；同步抛出的（`onError`）不分有意无意都记，事务令牌的拒绝也成了 ERROR（身份校验、并发上限在它外面，它收不到）。
 2. 业务异常回一句固定的话，不带原类名和原消息：多数做法如此，rpc-api 规范也写了“不把异常细节直接透给调用方”。只带接口和方法，照 Thrift。
 3. `RpcException` 和状态异常保留码和消息，去掉原因链和栈。
 4. 不加开关。
@@ -166,7 +167,7 @@ Dubbo 自带的 `ExceptionFilter` 本来就是为了“避免调用方反序列�
 - **gRPC Java**：服务端未处理的异常一律回 `UNKNOWN`，细节全部去掉。要把状态发出去，得显式装 `TransmitStatusRuntimeExceptionInterceptor`；官方注明状态和元数据可能含服务端内部状态，一般不该发给客户端。<https://grpc.github.io/grpc-java/javadoc/io/grpc/util/TransmitStatusRuntimeExceptionInterceptor.html>
 - **Apache Thrift**：意外异常在服务端按 ERROR 记录，回给调用方的是 `TApplicationException(INTERNAL_ERROR, "Internal error processing <方法名>")`（THRIFT-1658）。<https://gerrit.mcp.mirantis.com/plugins/gitiles/packaging/sources/thrift/+/2853cc0adffae223e0861524eb8e23af03b7a19b%5E%21>
 - **Armeria**：`verboseResponses` 缺省关；打开后响应里带异常类型和完整栈，官方注明可能不安全。<https://javadoc.io/static/com.linecorp.armeria/armeria/1.28.3/com/linecorp/armeria/common/Flags.html>
-- **Spring Boot 4.1.3**：`server.error.include-message`、`include-stacktrace` 缺省 `never`，`include-exception` 缺省 `false`（`spring-boot-web-server-4.1.3.jar` 的配置元数据）。
+- **Spring Boot 4.1.3**：`spring.web.error.include-message`、`include-stacktrace` 缺省 `never`，`include-exception` 缺省 `false`（`spring-boot-autoconfigure-4.1.3.jar` 的配置元数据；旧名 `server.error.*` 从 4.0 起停用）。
 - **OWASP Error Handling Cheat Sheet**：对外只给通用的错误响应，细节记在服务端日志，不暴露实现细节。<https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html>
 - **Google AIP-193**：错误消息简短、面向开发者，不假定读者了解实现；程序要用的信息放结构化的 `ErrorInfo`。<https://google.aip.dev/193>
 - **反序列化**：Spring Framework 6.0 删掉了 HTTP Invoker、JMS Invoker、Hessian 等远程调用；GHSA-4wrc-f8pq-fpqp 写明起因是反序列化不可信数据可导致远程代码执行。Dubbo 3.2 起序列化检查缺省 STRICT，不在白名单的类一律不收。所以不扩大白名单。<https://github.com/advisories/GHSA-4wrc-f8pq-fpqp>、<https://github.com/spring-projects/spring-framework/wiki/Spring-Framework-6.0-Release-Notes>、<https://dubbo.apache.org/en/overview/mannual/java-sdk/tasks/security/class-check>
