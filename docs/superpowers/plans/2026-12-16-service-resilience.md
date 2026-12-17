@@ -947,7 +947,7 @@ Expected：全部 PASS。`promtool` 的两条要 Docker，到 Task 12 的 `Obser
 
 ### Task 11a: Dubbo 提供方：出口异常整形
 
-> 设计补充 `docs/superpowers/specs/2026-12-16-provider-exception-transport-design.md`，维护者 2026-12-17 00:59 批准。排在 Task 12 前面，2.5.0 的文档一并覆盖，版本号不另升。实施中另加 `ProviderTraceContextCapture`（日志的 trace_id，12-17 卡片待确认），全新审稿后补兜底与边界，见设计补充开头的“实施后修订”。
+> 设计补充 `docs/superpowers/specs/2026-12-16-provider-exception-transport-design.md`，维护者 2026-12-17 00:59 批准。排在 Task 12 前面，2.5.0 的文档一并覆盖，版本号不另升。实施中另加 `ProviderTraceContextCapture`（日志的 trace_id，维护者 12-17 09:23 在选择框确认），全新审稿后补兜底与边界，见设计补充开头的“实施后修订”。
 
 **Files:**
 - Create: `utils/src/main/java/com/kellen/config/dubbo/ProviderExceptionFilter.java`、`utils/src/main/java/com/kellen/config/dubbo/ExceptionFilterExclusion.java`、`utils/src/main/java/com/kellen/config/dubbo/ProviderTraceContextCapture.java`

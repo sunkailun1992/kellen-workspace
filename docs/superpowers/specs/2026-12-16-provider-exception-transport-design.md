@@ -5,8 +5,9 @@
 - 已定：
   - 12-16 17:35 维护者在选择框里定了“本轮一并补上”：提供方异常传不出去、还把整条连接断掉的问题，这一轮修。
   - 12-17 00:59 维护者在选择框里选了“出口统一整形”，即下文方案 A。
+  - 12-17 09:23 维护者在选择框里选了“加小过滤器记下 span 上下文”：整形处的日志靠 `ProviderTraceContextCapture` 带 trace_id（“放在哪”与“我定的”第 6 条）。
 - 提交前核对（12-17）：对照 Dubbo 3.3.7 源码，“日志”一节补写受检异常和声明过的异常也记，“已知边界”第 3 条补上指标过滤器，新增第 9 至 11 条。方案、三种形状和测试不变。
-- 实施后修订（12-17）：实施中发现服务端 span 由 OTel agent 的 Dubbo 过滤器（顺序 −1）开，在整形里面，Dubbo 自己的链路观测在 Micrometer 1.17.3 上不生效，原稿“记日志时带得上 trace_id”不成立；另加记下上下文的过滤器，12-17 维护者卡片上待确认，先按推荐做（“放在哪”）。全新审稿后：补整形与记日志自己出错的兜底（“三条路都管”），调用方在调用进来时取好（“日志”），承诺收窄到经过提供方过滤器链的异常；“已知边界”第 2、5、8、11 条改正，新增第 12 至 15 条；“我定的”第 1 条的理由改正，新增第 6 条。三种形状不变。
+- 实施后修订（12-17）：实施中发现服务端 span 由 OTel agent 的 Dubbo 过滤器（顺序 −1）开，在整形里面，Dubbo 自己的链路观测在 Micrometer 1.17.3 上不生效，原稿“记日志时带得上 trace_id”不成立；另加记下上下文的过滤器（“放在哪”），维护者 12-17 09:23 在选择框确认。全新审稿后：补整形与记日志自己出错的兜底（“三条路都管”），调用方在调用进来时取好（“日志”），承诺收窄到经过提供方过滤器链的异常；“已知边界”第 2、5、8、11 条改正，新增第 12 至 15 条；“我定的”第 1 条的理由改正，新增第 6 条。三种形状不变。
 
 ## 结论
 
@@ -72,7 +73,7 @@ Dubbo 自带的 `ExceptionFilter` 本来就是为了“避免调用方反序列�
 ### 放在哪
 
 - 新的提供方 `Filter`（utils），顺序 −200,000。Dubbo 的 Echo（−110,000）、ClassLoader（−30,000）、Generic（−20,000），utils 的调用方身份（−20,000）、并发上限（−15,000）、上下文、事务令牌，以及 OTel Java agent 开服务端 span 的过滤器（−1，按 agent 2.33.1 的字节码核对），都在它里面；Dubbo 的上下文、性能剖析、链路观测（`MIN_VALUE + 50`）与指标（`MIN_VALUE + 100`）在它外面。
-- 日志带 trace_id：服务端 span 由 agent 的过滤器开，里层一返回就关掉作用域，整形记日志时它已不是当前上下文；Dubbo 自己的链路观测在 Micrometer 1.17.3 上不生效（启用条件里的类 `io.micrometer.observation.NoopObservationRegistry` 在 1.17.3 里没有）。所以另加提供方过滤器 `ProviderTraceContextCapture`（顺序 0，在 agent 的 span 里），把当前链路上下文存进这次调用，整形记日志时临时恢复、记完复原，做法同 utils 已有的 `TraceContextTaskDecorator`。12-17 维护者卡片上待确认，先按推荐做。
+- 日志带 trace_id：服务端 span 由 agent 的过滤器开，里层一返回就关掉作用域，整形记日志时它已不是当前上下文；Dubbo 自己的链路观测在 Micrometer 1.17.3 上不生效（启用条件里的类 `io.micrometer.observation.NoopObservationRegistry` 在 1.17.3 里没有）。所以另加提供方过滤器 `ProviderTraceContextCapture`（顺序 0，在 agent 的 span 里），把当前链路上下文存进这次调用，整形记日志时临时恢复、记完复原，做法同 utils 已有的 `TraceContextTaskDecorator`。维护者 12-17 09:23 在选择框确认这个做法。
 - 关掉 Dubbo 自带的 `ExceptionFilter`：给每个服务的 `filter` 追加 `-exception`，做法同现有的 `SecurityPropagationExclusion`（`ConfigPostProcessor`）。新过滤器接手它的两件事：记日志，把异常换成传得过去的。
 
 ### 三种形状
@@ -158,7 +159,7 @@ Dubbo 自带的 `ExceptionFilter` 本来就是为了“避免调用方反序列�
 3. `RpcException` 和状态异常保留码和消息，去掉原因链和栈。
 4. 不加开关。
 5. 作为 Task 11a 排在 Task 12 前面，2.5.0 的文档一并覆盖；版本号不另升。
-6. 日志的 trace_id 靠另加的 `ProviderTraceContextCapture` 恢复服务端 span 的上下文（12-17 卡片待确认）。另两个选项：把整形挪到顺序 0、放进 agent 的 span 里，代价是顺序小于 0 的过滤器（身份、并发上限、Generic 等）抛出的意外异常整形不到，agent 的 span 也只看到整形后的异常；保持原样，日志不带 trace_id。
+6. 日志的 trace_id 靠另加的 `ProviderTraceContextCapture` 恢复服务端 span 的上下文（维护者 12-17 09:23 在选择框确认）。另两个选项：把整形挪到顺序 0、放进 agent 的 span 里，代价是顺序小于 0 的过滤器（身份、并发上限、Generic 等）抛出的意外异常整形不到，agent 的 span 也只看到整形后的异常；保持原样，日志不带 trace_id。
 
 ## 主流依据
 
