@@ -1,7 +1,7 @@
 # 服务间熔断、并发上限与超时（设计）
 
 - 日期：2026-12-15（新加坡时间）
-- 状态：维护者 2026-12-16 10:45 批准。实施计划：`docs/superpowers/plans/2026-12-16-service-resilience.md`
+- 状态：维护者 2026-12-16 10:45 批准；2026-12-23 上线完成（02:50 切到 `enforce`，03:31 逐条验收，结果记在 LLM-Wiki 的上线证据页）。实施计划：`docs/superpowers/plans/2026-12-16-service-resilience.md`
 - 设计补充：`docs/superpowers/specs/2026-12-16-provider-exception-transport-design.md`（提供方异常的出口整形），维护者 2026-12-17 00:59 批准，计划 Task 11a。
 - 已定：
   - 2026-12-08 22:5x：维护者批准 6 阶段之外四个缺口的顺序：容器化集成测试 → 服务间熔断限流 → 环境隔离 → 镜像交付与 k8s。本稿是第二项。
