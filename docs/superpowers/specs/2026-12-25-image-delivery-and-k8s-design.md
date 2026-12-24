@@ -133,7 +133,7 @@ Pod 把自己的 IP 注册到 Nacos，Dubbo 与内部 HTTP 都是 Pod 直连，�
 
 fleet-identity 加一种首次取证方式。
 
-- 配置项 `fleet.security.identity.openbao.bootstrap.method`：`approle`（缺省，现在的做法）或 `kubernetes`。
+- 配置项 `fleet.security.identity.openbao.bootstrap`：`approle`（缺省，现在的做法）或 `kubernetes`。
 - `kubernetes` 时，读投射令牌文件，向 OpenBao 的认证挂载点登录（请求体是角色名加令牌），拿到一个 5 分钟的令牌，签自己的 CSR，用完即吊销。角色名就是服务名，挂载点和令牌文件路径可配。
 - 续期不变：凭当前证书做证书认证。证书过期了就再走一次首次取证。
 - OpenBao 一侧（Terraform，`enable_kubernetes_auth` 打开时）：每个服务一个角色，绑定“命名空间 + 同名 ServiceAccount”，策略只许签自己的角色。别的服务的令牌登录不上这个角色，登录上了也签不了别人的证书。
@@ -193,7 +193,9 @@ kubelet 的 HTTP 探针不能带客户端证书。用 HTTPS 探测时它不校�
 
 公开仓库用的 GitHub 托管 runner 是 4 核、16 GB 内存、14 GB 磁盘。9 个 JVM 各限 768 MiB，加中间件和集群自身约 11 GB，装得下但不宽裕，所以 Pod 分批启动；磁盘先清出空间再拉镜像。
 
-中间件目录自己也有一条从零演练，放在 utils 的 CI，不带集群：全新 runner 上 `init` → `up` → 生成环境参数文件 → 置备 → 渲染发布 → 逐份读回。它证明“换一台 Linux 服务器直接初始化”这条路，比 kind 那一轮快，改中间件定义时先看它。
+中间件目录自己也有一条从零演练，放在 utils 的 CI，不带集群：全新 runner 上 `init` → `up` → 生成环境参数文件 → 置备 → 渲染发布 → 逐份读回（就是 `ops/scripts/fresh_environment.py` 这一条命令，跑两遍，第二遍必须无变更）。它证明“换一台 Linux 服务器直接初始化”这条路，比 kind 那一轮快，改中间件定义时先看它。
+
+kellen-workspace 的工作流里另有一个 `server` 任务，不建集群：用 `ops/compose/services/` 在执行器上起服务（AppRole 取证，身份目录由 `ops/openbao/enroll_service.py` 登记），做同样的冒烟。它证明没有集群的服务器这条路。
 
 依赖外部服务的几项（模型接口、向量库、检索引擎、日志索引）在 CI 里没有。哪些是启动时的硬依赖要在 CI 里试出来；起不来的给假值或关掉对应功能，逐项记在计划和验收结果里，不把“用假值起来了”写成“验证过功能”。
 

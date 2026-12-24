@@ -158,9 +158,11 @@ custom:
 | `init-env-file` | 按公开的键清单生成该环境的私有环境文件：口令随机生成；共用中间件时用 `--share-infra-from` 从另一个环境文件抄地址类的键（按键名清单，不显示值） |
 | `nacos` | 建命名空间、应用账号、角色与权限（本命名空间读写，`FLEET_SECURITY` 分组只读） |
 | `postgres` | 输出建库建角色的 SQL（8 个库，同名角色，收回 `PUBLIC` 的连接权限），经标准输入交给调用方指定的 `psql` 命令执行，口令不进命令行 |
-| `names` | 列出该环境要用到的 RocketMQ 主题、消费组、账号名，供初始化任务照着加 |
+| `names` | 列出该环境派生出来的各类名字 |
+| `rocketmq` | 输出该环境要建的主题、消费组、账号的 `mqadmin` 命令行，供初始化任务照着加 |
+| `service-env` | 按服务裁出进程要的环境变量（服务器上 Compose 用的 `env_file`，或 k8s 的 Secret 与 values），管理员口令不进去 |
 
-配置发布仍用 `render_nacos.py` 加 `sync_nacos.py --publish`；Keycloak、OpenBao 用各自的 Terraform。RocketMQ 的主题与账号在 NAS 上由初始化任务建，本轮不自动化；CI 里的 RocketMQ 不开鉴权、自动建主题。
+配置发布仍用 `render_nacos.py` 加 `sync_nacos.py --publish`；Keycloak、OpenBao 用各自的 Terraform。仓库里那份 Compose 起的 RocketMQ 与现网一样关自动建主题、开鉴权，主题与账号由 `bootstrap.py provision` 在容器里建；NAS 现网的由维护者加进初始化任务，本轮不自动化。
 
 ### 9. NAS 上的 `github-test`
 
@@ -235,7 +237,8 @@ custom:
 ## 回滚
 
 - 代码：各仓库 `main` 退回合入前的提交（记在台账里），私有文件与私有工具从备份恢复，再统一重启。
-- dev 的 Nacos：环境名参数化不改渲染结果；地址表补全发布的 6 份 dataId，用发布前留的快照经 `sync_nacos.py --publish --previous` 发回去。
+- dev 的 Nacos：环境名参数化不改渲染结果；地址表补全发布的 6 份 dataId，用发布前留的快照经 `sync_nacos.py --publish --previous` 发回去（把快照当候选、把这次渲染的目录当 `--previous`）。
+- 代码（含 kellen-workspace）、私有文件、这 6 份 dataId 要同进同退。只把 Nacos 发回上一版而代码留在新版时，本机入口拿不到 Keycloak 签发地址，网关起不来；只退代码不退 Nacos 时旧版能读新内容，但地址表里多出的键没人用。
 - NAS 上的 `github-test`：删命名空间与应用账号、删 8 个库与角色、`terraform destroy` 该域的状态。都只动 `github-test` 名下的东西。
 
 ## 验收
@@ -253,6 +256,7 @@ custom:
 - Seata 共用一个 TC，事务日志在一起，锁按数据源区分，互不影响。
 - 观测栈共用，测试环境的服务不在 NAS 的 Prometheus 抓取清单里；以后接入时告警要按 `environment` 标签分开。
 - `github-test` 在维护者补上 OpenBao 与 RocketMQ 之前不能跑 strict 模式的整套服务。
+- 共用 OpenBao 实例的第二个环境还差一件事没有定：客户端只认 `spiffe://<信任域>/openbao` 加本环境的根，而一个实例的监听证书只能跟一个环境的根。给 `github-test` 配 OpenBao 之前要先选一种做法（给第二个环境单独开一个监听端口并配它自己的证书，或单独起一个实例）。
 
 ## 执行者定的事
 

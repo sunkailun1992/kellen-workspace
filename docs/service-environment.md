@@ -11,7 +11,7 @@
 - 环境文件可以提供当前消费方的真实 provider key 或 LiteLLM 应用 key；入口不执行模型调用、不自动更改 Nacos、不推定业务已切换到 LiteLLM。
 
 - 服务专属凭据（2026-11-20 第5阶段）：`GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET` 只给 gateway，`GITHUB_KEYCLOAK_AI_CLIENT_SECRET` 只给 ai，`GITHUB_KEYCLOAK_RAG_CLIENT_SECRET` 只给 rag，`GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET` 只给 user；`GITHUB_ROCKETMQ_USER_*` 只给 user，`GITHUB_ROCKETMQ_MESSAGE_*` 只给 message；`GITHUB_NACOS_ADMIN_*` 只给运维脚本、不进任何服务。`GITHUB_ROCKETMQ_HOST/PORT` 这类地址与服务用的 `GITHUB_NACOS_USERNAME/PASSWORD` 照常分发给全部服务（地址在发布时渲染进 Nacos 的共享地址表，见下）。
-- 运行时环境键（2026-11-21 第5阶段；2026-12-25 随 utils 2.6.0 调整）：Nacos 里只放占位符的四个 Keycloak 客户端密钥与四个模型 key（`GITHUB_GOOGLE_API_KEY`、`GITHUB_DEEPSEEK_API_KEY`、`GITHUB_QWEN_API_KEY` 只给 ai-agent，`GITHUB_RAG_QWEN_API_KEY` 只给 rag），以及登录 Nacos 用的 `GITHUB_NACOS_USERNAME/PASSWORD`，只能由服务进程环境提供。地址不在此列：Keycloak 签发地址、OpenBao 地址、模型入口地址、RAG 引擎地址、网关对外地址等都在发布时从环境的私有输入渲染进 Nacos 的共享地址表 `reuse-configuration.yaml`，换服务器只改那一处再重新发布。Jar/CLI 经受管 application.properties 拿到；IDEA 原生入口不挂 JVM 参数、不加载该文件，改由每服务原生 env 文件提供，范围与 application.properties 相同（客户端密钥只给各自服务，没有声明消费者的 Keycloak 键不进任何 env 文件）。源码目录的私有引导 `config/application-dev.yml` 只放 Nacos 地址（`GITHUB_NACOS_SERVER_ADDR`）、命名空间（`GITHUB_NACOS_NAMESPACE`）与分组（`GITHUB_NACOS_GROUP`），不放口令；服务账号口令只有 dev.env 一处。连哪个环境由这五个变量决定：地址、命名空间、账号、口令不带默认值，分组不给就是 `DEFAULT_GROUP`；本机托管入口另外核对 dev.env 里写明 `GITHUB_NACOS_NAMESPACE=github-dev`。
+- 运行时环境键（2026-11-21 第5阶段；2026-12-25 随 utils 2.6.0 调整）：Nacos 里只放占位符的四个 Keycloak 客户端密钥与四个模型 key（`GITHUB_GOOGLE_API_KEY`、`GITHUB_DEEPSEEK_API_KEY`、`GITHUB_QWEN_API_KEY` 只给 ai-agent，`GITHUB_RAG_QWEN_API_KEY` 只给 rag），以及登录 Nacos 用的 `GITHUB_NACOS_USERNAME/PASSWORD`，只能由服务进程环境提供。地址不在此列：Keycloak 签发地址、OpenBao 地址、模型入口地址、RAG 引擎地址、网关对外地址等都在发布时从环境的私有输入渲染进 Nacos 的共享地址表 `reuse-configuration.yaml`，换服务器只改那一处再重新发布。例外是 OpenBao 地址：私有 JSON 里还留着 `FLEET_SECURITY_IDENTITY_OPENBAO_URI` 的服务会盖过地址表，换地址时要一并删掉或改掉（见「每服务私有 JSON」）。Jar/CLI 经受管 application.properties 拿到；IDEA 原生入口不挂 JVM 参数、不加载该文件，改由每服务原生 env 文件提供，范围与 application.properties 相同（客户端密钥只给各自服务，没有声明消费者的 Keycloak 键不进任何 env 文件）。源码目录的私有引导 `config/application-dev.yml` 只放 Nacos 地址（`GITHUB_NACOS_SERVER_ADDR`）、命名空间（`GITHUB_NACOS_NAMESPACE`）与分组（`GITHUB_NACOS_GROUP`），不放口令；服务账号口令只有 dev.env 一处。连哪个环境由这五个变量决定：地址、命名空间、账号、口令不带默认值，分组不给就是 `DEFAULT_GROUP`；本机托管入口另外核对 dev.env 里写明 `GITHUB_NACOS_NAMESPACE=github-dev`。
 
 代码策略在 `scripts/service_runtime_environment.py`。名称区别于本机临时运维 helper，避免动态导入时与其它同名 `service_environment` 模块冲突。
 
@@ -35,9 +35,14 @@ AI 文件示意（仅键与占位符；真实值不能粘进对话或 Git）：
 
 字段按实际部署需要提供；空 DB/缺 KEK 的 AI 行为仍由服务的 typed unconfigured 合同决定。不要把样例占位符当成有效配置。
 
-ai-agent 可选键为公开模板的 `GITHUB_GOOGLE_API_KEY` / `GITHUB_GOOGLE_CHAT_MODEL`、DeepSeek 的 API_KEY/MODEL、Qwen 的 API_KEY/CHAT_MODEL；rag 可选 `GITHUB_RAG_QWEN_API_KEY`。对应的 `*_BASE_URL` 与 `GITHUB_RAG_ENGINE_URL` 仍被接受（旧文件不用改），但自 utils 2.6.0 起 Nacos 不再引用它们：地址以共享地址表为准，写在这里不生效（引擎的共享密钥 `GITHUB_RAG_ENGINE_API_KEY` 第5阶段退役，rag 改用 Keycloak 客户端凭证）。其余六个服务本批没有额外 OS 键，不接受 AI 的文件。
+ai-agent 写在这里生效的可选键是三个模型 key：`GITHUB_GOOGLE_API_KEY`、`GITHUB_DEEPSEEK_API_KEY`、`GITHUB_QWEN_API_KEY`；rag 是 `GITHUB_RAG_QWEN_API_KEY`。三个模型名 `GITHUB_GOOGLE_CHAT_MODEL`、`GITHUB_DEEPSEEK_MODEL`、`GITHUB_QWEN_CHAT_MODEL`，以及各 `*_BASE_URL` 与 `GITHUB_RAG_ENGINE_URL` 仍被接受（旧文件不用改），但写在这里不生效：它们在发布时就从环境的私有输入渲染成具体值（模型名在 `ai-agent-spring.yaml`，私有输入没给就用模板缺省；地址自 utils 2.6.0 起在共享地址表），服务从 Nacos 拿到的不再是占位符。要换模型或地址，改私有输入文件再重新发布（引擎的共享密钥 `GITHUB_RAG_ENGINE_API_KEY` 第5阶段退役，rag 改用 Keycloak 客户端凭证）。其余六个服务除下面的服务身份键外没有额外 OS 键，不接受 AI 的文件。
 
-服务身份（2026-12-02 第一期，utils 2.1.3 起；2026-12-03 第二期起网关也要）：9 个服务（8 个 Dubbo 服务与 gateway）都可配 `FLEET_SECURITY_IDENTITY_DIRECTORY`（私有目录，绝对路径）、`FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`（信任包根证书 DER 的 SHA-256，64 位小写十六进制）、`FLEET_SECURITY_IDENTITY_OPENBAO_URI`（OpenBao 地址，必须 `https`）。它们经 Spring 宽松绑定落到 `fleet.security.identity.directory`、`fleet.security.identity.bundle.sha256`、`fleet.security.identity.openbao.uri`，服务的 yml 与 Nacos 不加占位符；值不是秘密，但每台机器不同，所以和其它键一样只写进本服务的私有 JSON。gateway 不走 Dubbo，第二期起它的出站 mTLS 与管理端口 HTTPS 也用本机身份（`com:fleet-identity`），三项同样写进 gateway 的私有 JSON；格式不对按 `SERVICE_ENV_VALUES_INVALID` 拒。
+服务身份（2026-12-02 第一期，utils 2.1.3 起；2026-12-03 第二期起网关也要）：9 个服务（8 个 Dubbo 服务与 gateway）的私有 JSON 都收下面三个键，经 Spring 宽松绑定落到 `fleet.security.identity.*`。gateway 不走 Dubbo，第二期起它的出站 mTLS 与管理端口 HTTPS 也用本机身份（`com:fleet-identity`）。入口给了哪项核哪项的格式，不对或留空串按 `SERVICE_ENV_VALUES_INVALID` 拒；不核有没有写全。
+
+- 信任根，9 份都要写：`FLEET_SECURITY_IDENTITY_DIRECTORY`（私有目录，绝对路径，落到 `fleet.security.identity.directory`）与 `FLEET_SECURITY_IDENTITY_BUNDLE_SHA256`（信任包根证书 DER 的 SHA-256，64 位小写十六进制，落到 `fleet.security.identity.bundle.sha256`）。值不是秘密，但每台机器不同，只认进程环境，不放进 Nacos；缺了哪项，安全模式不是 `off` 的服务就启动失败，报错点名缺的配置键。
+- OpenBao 地址，可选：自 utils 2.6.0 起开发机也用 Nacos 里的值，即共享地址表 `reuse-configuration.yaml` 的 `custom.openbao-uri`，由 `FLEET_SECURITY/fleet-security-policy.yaml` 引用成 `fleet.security.identity.openbao.uri`。私有 JSON 不写 `FLEET_SECURITY_IDENTITY_OPENBAO_URI`（必须 `https`）时，入口照常准备和启动，也不往进程环境里补这个变量；写了就原样传给进程并盖过 Nacos，只改地址表对这个服务不起作用。
+
+换 OpenBao 地址时，先发布并读回地址表，再把 9 份私有 JSON 里还留着的这一项整个删掉（或改成新地址），然后重启服务：续期证书用的地址在启动时就定了，不会跟着 Nacos 变。入口不清理父环境里的同名变量，shell、IDE 或 `--runtime-env` 指向的私有文件里设过的也要去掉。
 
 文件同时用于 CLI 与原生 IDE，值须能被 JetBrains 原生 parser 无损表示：拒绝开头空白、美元符号、双引号和控制字符，不裁剪或改写秘密。支持的 `#`、单引号、反斜线和 Unicode 以受管双引号格式写入 `.env`；不使用 `shlex.quote`，不执行变量展开。若实际凭据超出该格式，停止并调整受支持的输入方案，不能静默转义成另一个值。
 
@@ -92,11 +97,13 @@ IntelliJ IDEA 官方支持 Application/Spring Boot 的原生 env 文件，无需
 
 | 入口 | 运行时环境键从哪里来 |
 |---|---|
-| IDEA 原生 Run/Debug | 每服务原生 env 文件，Before launch 每次从 dev.env 重新生成 |
+| IDEA 原生 Run/Debug | 每服务原生 env 文件，Before launch 每次从 dev.env 重新生成；私有 JSON 的键也写在这份文件里 |
 | `run-observed.py` / `run-observed-jar.py` | 受管 application.properties（`-Dspring.config.additional-location`）；私有 JSON 的键进目标 OS 环境 |
 | 容器镜像（服务器上的 Compose、Kubernetes） | 同名 OS 环境变量（compose `env_file` / `secrets`、Kubernetes Secret），不新增镜像专用的配置名 |
 
-Nacos 里的 `${GITHUB_KEYCLOAK_*_CLIENT_SECRET}`、模型 key 与应用 yml 里的 `${GITHUB_NACOS_SERVER_ADDR}`、`${GITHUB_NACOS_NAMESPACE}`、`${GITHUB_NACOS_USERNAME}` 等占位符在三种入口里按同一个名字解析，本机文件只是给这些名字赋值，不引入只有本机才认的配置键。任何入口缺了值都应在启动时报占位符无法解析；`application-*.yml` 里 `${GITHUB_NACOS_USERNAME:nacos}` 这类默认值会让缺值静默回落到默认账号，第5阶段任务 23 删除。
+Nacos 里的 `${GITHUB_KEYCLOAK_*_CLIENT_SECRET}`、模型 key 与应用 yml 里的 `${GITHUB_NACOS_SERVER_ADDR}`、`${GITHUB_NACOS_NAMESPACE}`、`${GITHUB_NACOS_USERNAME}` 等占位符在三种入口里按同一个名字解析，本机文件只是给这些名字赋值，不引入只有本机才认的配置键。
+
+缺值时不一定有点名变量的报错：Spring 在加载配置、绑定属性时遇到解析不了的占位符会原样留着，Nacos 客户端拿到的是 `${…}` 这段字面量。地址、命名空间、账号或口令缺了，服务连不上 Nacos 或取配置被拒，启动失败；看到这类间接的报错，先核对这几个变量给没给。分组不给就是 `DEFAULT_GROUP`。变量设成空串不算没给：不报错，Nacos 客户端把空地址回落到本机的 8848 端口、把空命名空间当成 public，所以私有文件与环境里不要留空的键。`application-*.yml` 里 `${GITHUB_NACOS_USERNAME:nacos}` 这类默认值已在第5阶段任务 23 删除，缺值不会静默回落到默认账号。
 
 Keycloak 的 HTTPS 证书由 mkcert 本地 CA 签发：网关启动时就要取发现文档，资源服务器首个请求取公钥，运行服务的 JDK 必须信任这个根证书。本机 Zulu 21 已由 `mkcert -install` 写入；Jar 换到别的机器或以后做镜像时，要把同一个根证书导入那里的 JDK 信任库（镜像里在构建时导入），或改用正式 CA 证书。它不是配置键，同样跟着部署环境走。
 

@@ -39,15 +39,15 @@
 
 | 文件 | 每什么一份 | 里面是什么 | 怎么来 |
 |---|---|---|---|
-| 服务器参数文件（`middleware/.env`） | 每台中间件主机 | 数据目录、对外绑定地址、各端口、运行用户、内存上限、各中间件的管理员口令、启用哪些可选分组 | `bootstrap.py init --host-type nas|linux`：从 `hosts/<类型>.env.example` 复制，空着的私有值随机生成；已存在就不覆盖 |
-| 环境参数文件（`<环境>.env`） | 每个环境 | 这个环境用哪台主机、哪些端口，各服务连中间件的账号口令，功能开关，`GITHUB_NACOS_NAMESPACE=<环境名>` | `bootstrap.py env-file --env <环境名> --host <服务访问这台机器用的主机名或地址>`：端口与管理员凭据取自服务器参数文件，应用口令随机生成 |
+| 服务器参数文件（`middleware/.env`） | 每台中间件主机 | 数据目录、对外绑定地址、服务访问这台机器用的主机名或地址、主环境名、各端口、内存上限、各中间件的管理员口令、启用哪些可选分组。键一律 `MW_` 开头（Compose 插值时 shell 里的同名变量优先于 `.env`，加前缀并由 `bootstrap.py` 清空环境后调用） | `bootstrap.py init --host-type nas|linux --advertise-host <主机名或地址> --env <主环境>`：从 `hosts/<类型>.env.example` 复制，空着的私有值随机生成；已存在就不覆盖，只补新增的键 |
+| 环境参数文件（`<环境>.env`） | 每个环境 | 这个环境用哪台主机、哪些端口，各服务连中间件的账号口令，功能开关，`GITHUB_NACOS_NAMESPACE=<环境名>` | `bootstrap.py env-file --env <环境名>`：主机、端口与管理员凭据每次按服务器参数文件刷新，应用口令首次随机生成、之后保留，外部输入（模型接口、授权键等）留给操作者填 |
 
 其余全部是仓库里的定义，由这两份文件派生：中间件怎么起（Compose 直接读服务器参数文件）、Nacos 里的地址表与凭据（`render_nacos.py --env-file`）、服务的引导变量（Nacos 的地址、命名空间、账号、口令四个必填，分组不给就是 `DEFAULT_GROUP`）、chart 的私有 values。
 
 所以：
 
-- **换服务器** = 新机器上 `init` → `up` → `env-file` → 置备（`provision_env.py`）→ 渲染并发布 Nacos → 把服务的 `GITHUB_NACOS_SERVER_ADDR` 指过去。
-- **只换 IP 或端口** = 改环境参数文件里一个值 → 渲染 → 发布（只有地址表一份 dataId 变）→ 重启服务。
+- **换服务器** = 新机器上 `init` → `up` → `env-file` → 置备（`bootstrap.py provision`）→ Keycloak 与 OpenBao 的 Terraform → 渲染并发布 Nacos → 把服务的 `GITHUB_NACOS_SERVER_ADDR` 指过去。机器上有仓库检出时，这一串是一条命令：`ops/scripts/fresh_environment.py`。
+- **只换 IP 或端口** = 改服务器参数文件里一个值 → `up`（证书按新地址重签，受影响的容器重建）→ `env-file`（派生键刷新）→ 渲染 → 发布（只有地址表一份 dataId 变）→ 重启服务。中间件不归这份 Compose 管的环境（现在的 NAS）直接改环境参数文件里那个值，后面相同。
 - 开发机上的 `dev.env` 就是开发环境的环境参数文件，地位与别的环境相同；它现在在开发机上只是因为开发环境的服务跑在开发机上。
 
 ## 二、Nacos 的地址表（第一批就做，随统一重启生效）
@@ -79,18 +79,21 @@
 ```
 compose.yaml            全部中间件；可选分组用 profiles；镜像写版本并固定摘要
 hosts/linux.env.example 普通 Linux 服务器的参数样例
-hosts/nas.env.example   NAS 的参数样例（数据目录在 NAS 卷上、运行用户写成 uid:主组、内存上限更紧、启动等待更长）
-init/<中间件>/…         每个中间件的初始化文件（配置、建库脚本、主题清单等），一次性任务容器把它们放进卷里
-images.lock             镜像名、版本、多架构摘要
-bootstrap.py            只用标准库：init / up / status / env-file / images save|load
-README.md               一台新机器从零到可用；NAS 与 Linux 的差别；搬数据的做法
+hosts/nas.env.example   NAS 的参数样例（数据目录在 NAS 卷上、调 Docker 要带 sudo、端口按现网、内存上限更紧、启动等待更长）
+init/<中间件>/…         每个中间件的初始化文件（配置、建库脚本、主题清单等），一次性任务容器把它们放进数据目录
+images.lock             镜像名、版本、多架构摘要、各平台的镜像 ID
+bootstrap.py            只用标准库：init / up / status / env-file / provision / images / down
+fleet_provision.py      置备逻辑（建库与角色、RocketMQ 期望状态、Nacos 命名空间与账号、环境参数文件的逐键表）
+lock_images.py          查镜像仓库，更新 images.lock 与 compose.yaml 里的摘要
+README.md               一台新机器从零到可用；NAS 与 Linux 的差别；与现网的对照表；搬数据的做法
 ```
 
-- 两种主机用同一份 `compose.yaml`，差别只在参数文件：数据目录 `${DATA_ROOT}`、绑定地址 `${BIND_ADDRESS}`、端口、`${RUN_UID}:${RUN_GID}`、内存上限、可选分组。NAS 上绑定文件只认主组，所以不靠附加组；初始化文件由一次性任务以 root 读目录、写进卷并改属主，不直接把单个文件绑进业务容器。
+- 两种主机用同一份 `compose.yaml`，差别只在参数文件：数据目录 `MW_DATA_ROOT`、绑定地址 `MW_BIND_ADDRESS`、对外地址 `MW_ADVERTISE_HOST`、端口、内存上限、可选分组。不设全局的运行用户：各镜像用自己的缺省用户，数据目录的属主由一次性任务以 root 改好。NAS 上绑定文件只认主组，所以不靠附加组，也不把单个文件绑进业务容器；初始化文件由一次性任务读目录、写进数据目录并改属主。
 - 每个服务有健康检查；依赖用 `depends_on` 的健康条件。`bootstrap.py up` 用 `up -d` 起，再自己逐个核对，常驻服务全部健康、一次性任务全部以 0 退出才返回（不靠 `up --wait`，原因见第六节第 2 条）。
-- 初始化都是可重复执行的一次性任务：PostgreSQL 的管理库与扩展、Nacos 开鉴权与管理员、RocketMQ 的 broker 配置与主题、Seata 的 file 模式与注册、Keycloak 引导管理员（域由 Terraform 建）、OpenBao 初始化与解封（产出的解封材料只写到操作者指定的 0600 文件，由操作者保管）。每个环境的库、账号、命名空间由 `provision_env.py` 置备。
-- 核心七个（Nacos、PostgreSQL、Redis、RocketMQ、Seata、Keycloak、OpenBao）从零验证。观测、AI 网关、对象存储、向量库与图库、RAG 引擎等按现网结构登记为可选分组，仓库里已有的编排（`ops/observability`、`ops/openbao`、`ops/ai-gateway`）归并进来；没从零实跑过的在 README 里标明。
-- 9 个服务在服务器上的部署是同级目录 `ops/compose/services/`：同一个镜像、同一组引导变量（`env_file`），接替各仓库里的旧 `deploy.sh`。
+- 初始化都是可重复执行的一次性任务：PostgreSQL 的管理库与扩展、Nacos 开鉴权与管理员、RocketMQ 的 broker 配置与管理员、Seata 的 file 模式与注册、Keycloak 引导管理客户端（域由 Terraform 建）、OpenBao 初始化与解封（产出只写到数据目录下一个 0600 的位置，由操作者挪走保管）以及主环境的 PKI。每个环境的库、主题与账号、命名空间由 `bootstrap.py provision` 置备（不归这份 Compose 管的中间件用 `ops/scripts/provision_env.py`）。
+- 一个 OpenBao 实例绑定一个主环境（`MW_HOME_ENV`）：客户端只认 `spiffe://<信任域>/openbao` 加本环境的根，监听证书只能跟一个环境。共用实例上的第二个环境怎么信任这张监听证书，这一轮没有解决，写在 README 的已知边界里。
+- 核心七个（Nacos、PostgreSQL、Redis、RocketMQ、Seata、Keycloak、OpenBao）从零验证，向量库（Qdrant）做成可选分组。观测、AI 网关、对象存储、图库、RAG 引擎、日志索引这一轮只在 README 的登记表里登记（在哪个目录、怎么起、从零实跑过没有），仓库里已有的编排（`ops/observability`、`ops/openbao`、`ops/ai-gateway`）现网在用，不搬不改。
+- 9 个服务在服务器上的部署是同级目录 `ops/compose/services/`：同一个镜像、由 `provision_env.py service-env` 按服务裁出的环境文件、`ops/openbao/enroll_service.py` 登记的身份目录，接替各仓库里的旧 `deploy.sh`。
 
 离线：`bootstrap.py images save` 按 `images.lock` 的摘要把镜像导出成文件，`images load` 在目标机导入，导入后按 `images.lock` 里记的镜像 ID 核对内容。有的镜像存储在导入后不保留仓库摘要（第六节第 3 条），所以 `images load` 另外生成一份只改镜像引用的覆盖文件，`up` 见到它就自动叠加。NAS 拉不到外部镜像仓库是已经发生过多次的事。
 
@@ -102,6 +105,7 @@ README.md               一台新机器从零到可用；NAS 与 Linux 的差别
 | 收拢没有改值 | 生效值逐键比对（上文）；统一重启前后的全链路对照 |
 | Linux 服务器能从零初始化 | utils 的 CI：全新执行器上 `init` → `up` → `env-file` → 置备 → 渲染发布 → 读回 |
 | 服务连得上这套中间件 | kellen-workspace 的 kind 端到端改为连这套 Compose 起的中间件（取代原设计里“集群内另起一次性中间件”） |
+| 没有集群的服务器也能跑服务 | 同一条工作流的 `server` 任务：`ops/compose/services/` 在执行器上起服务（AppRole 取证）并冒烟 |
 | NAS 这一种 | 只读对照：仓库定义与现网在服务、镜像、挂载点、环境变量键名上逐项一致；不重建现网 |
 | 没有写死的地址 | 合入前扫全部新增行的 IP 字面量与本机路径；另扫 9 个服务主资源目录里的字面地址 |
 

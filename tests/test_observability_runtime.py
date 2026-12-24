@@ -809,6 +809,48 @@ class RuntimePreparationTests(unittest.TestCase):
         with self.assertRaises(ValueError):idea.candidate(self.root,inputs)
         self.assertEqual(path.read_bytes(),before)
 
+    def test_openbao_address_in_service_json_is_an_optional_override(self):
+        # OpenBao 地址缺省由服务从 Nacos 的共享地址表读。私有 JSON 写了它：原样进原生 env 文件与进程环境，盖过 Nacos。从 JSON 删掉后重新
+        # 准备：不报错，原生 env 文件与进程环境里都没有这个变量，上一次写进去的值也不残留。两种情况下 application.properties 都不带服务
+        # 身份的键。
+        identity = {"FLEET_SECURITY_IDENTITY_DIRECTORY": str(self.root / "identity"),
+                    "FLEET_SECURITY_IDENTITY_BUNDLE_SHA256": "ab" * 32}
+        override = {"FLEET_SECURITY_IDENTITY_OPENBAO_URI": "https://openbao.invalid:8200"}
+        source = self.root.resolve() / "service-identity.json"
+        for service in runtime.SERVICES:
+            for expected in ({**identity, **override}, identity):
+                with self.subTest(service=service, override=expected is not identity):
+                    source.write_text(json.dumps(expected))
+                    source.chmod(0o600)
+                    receipt = runtime.prepare(service, "1.2.3", **self.inputs, service_envs={service: source})
+                    self.assertEqual(receipt["service_environment"]["keys"], sorted(expected))
+                    self.assertEqual(Path(receipt["service_env_config"]).read_text(encoding="utf-8"),
+                                     "".join(f'{key}="{expected[key]}"\n' for key in sorted(expected)))
+                    app = Path(receipt["app_config"]).read_text(encoding="utf-8")
+                    self.assertNotIn("FLEET_SECURITY_IDENTITY", app)
+                    self.assertNotIn("fleet.security.identity", app)
+                    self.assertEqual(runtime.launch_environment({"PATH": "keep"}, service, receipt),
+                                     {"PATH": "keep", **expected})
+
+    def test_native_preflight_accepts_service_json_without_openbao_address(self):
+        """Before launch 不要求私有 JSON 带 OpenBao 地址：九个服务都只给身份目录与信任包指纹时，准备与运行前校验照常通过。"""
+        path = self.create_idea_fixture()
+        source = self.root.resolve() / "service-identity.json"
+        source.write_text(json.dumps({"FLEET_SECURITY_IDENTITY_DIRECTORY": str(self.root / "identity"),
+                                      "FLEET_SECURITY_IDENTITY_BUNDLE_SHA256": "ab" * 32}))
+        source.chmod(0o600)
+        inputs = dict(self.inputs, service_envs={service: source for service in runtime.SERVICES})
+        _, _, after, _ = idea.candidate(self.root, inputs)
+        path.write_bytes(after)
+        for service in runtime.SERVICES:
+            with self.subTest(service=service):
+                receipt = runtime.prepare(service, "1.2.3", **inputs)
+                with patch.dict(os.environ, {}, clear=True):
+                    runtime.check_idea_runtime(service, receipt, self.root)
+                native = Path(receipt["service_env_config"]).read_text(encoding="utf-8")
+                self.assertIn("FLEET_SECURITY_IDENTITY_DIRECTORY=", native)
+                self.assertNotIn("FLEET_SECURITY_IDENTITY_OPENBAO_URI", native)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,6 +76,26 @@ class ServiceEnvironmentTests(unittest.TestCase):
                 with self.assertRaises(service.EnvironmentError)as raised:service.load_service_environment(self.path,'user')
                 self.assertEqual(raised.exception.reason_code,'SERVICE_ENV_VALUES_INVALID')
                 with self.assertRaises(service.EnvironmentError):service.process_environment({},'user',{key:bad})
+    def test_openbao_address_is_an_optional_override_for_every_service(self):
+        """OpenBao 地址缺省由服务从 Nacos 的共享地址表读：私有 JSON 不写它照常装载，也不替它往进程环境里补变量；写了就原样传给进程、盖过 Nacos。"""
+        openbao='FLEET_SECURITY_IDENTITY_OPENBAO_URI'
+        identity={'FLEET_SECURITY_IDENTITY_DIRECTORY':str(self.root/'identity'),
+                  'FLEET_SECURITY_IDENTITY_BUNDLE_SHA256':'ab'*32}
+        for name in sorted(service.SERVICES):
+            for expected in (identity,{**identity,openbao:'https://openbao.invalid:8200'}):
+                with self.subTest(service=name,override=openbao in expected):
+                    self.save(expected)
+                    values,metadata=service.load_service_environment(self.path,name)
+                    self.assertEqual(values,expected);self.assertEqual(metadata['keys'],sorted(expected))
+                    self.assertEqual(service.process_environment({'PATH':'keep'},name,values),{'PATH':'keep',**expected})
+        # 地址可以不写，两项信任根的格式核对不跟着放松；留空串不等于没写，三项都拒（要去掉地址就删整个键）。
+        for key,bad in [('FLEET_SECURITY_IDENTITY_DIRECTORY','relative/identity'),('FLEET_SECURITY_IDENTITY_DIRECTORY',''),
+                        ('FLEET_SECURITY_IDENTITY_BUNDLE_SHA256','AB'*32),('FLEET_SECURITY_IDENTITY_BUNDLE_SHA256',''),
+                        (openbao,'')]:
+            with self.subTest(key=key,bad=bad):
+                self.save({**identity,key:bad})
+                with self.assertRaises(service.EnvironmentError)as raised:service.load_service_environment(self.path,'user')
+                self.assertEqual(raised.exception.reason_code,'SERVICE_ENV_VALUES_INVALID')
     def test_foreign_service_never_receives_ai_keys_and_only_known_model_consumers_allowed(self):
         key='AI_MODELCONTROLPLANE_VERIFICATIONFILE'
         value=str(self.root/'model-verification.json')

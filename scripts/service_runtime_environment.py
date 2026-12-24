@@ -19,8 +19,9 @@ SERVICE_KEYS.update(ai=AI_KEYS,**{
                          'GITHUB_DEEPSEEK_API_KEY','GITHUB_DEEPSEEK_BASE_URL','GITHUB_DEEPSEEK_MODEL',
                          'GITHUB_QWEN_API_KEY','GITHUB_QWEN_BASE_URL','GITHUB_QWEN_CHAT_MODEL'}),
     'rag':frozenset({'GITHUB_RAG_QWEN_API_KEY','GITHUB_RAG_QWEN_BASE_URL','GITHUB_RAG_ENGINE_URL'})})
-# 服务身份（2026-12-02 第一期起）：私有目录（绝对路径）、信任包指纹（64 位小写十六进制）与 OpenBao 地址（https），
-# 每台机器不同，经 Spring 宽松绑定落到 fleet.security.identity.*；9 个服务都给（第二期起网关也要，见下）。
+# 服务身份（2026-12-02 第一期起）：经 Spring 宽松绑定落到 fleet.security.identity.*，9 个服务都收（第二期起网关也要，见下）。
+# 私有目录（绝对路径）与信任包指纹（64 位小写十六进制）是信任根，每台机器不同，只认进程环境、不放进 Nacos。OpenBao 地址（https）
+# 可选：自 utils 2.6.0 起服务缺省从 Nacos 的共享地址表取，私有 JSON 写了就盖过它，换地址时要一并删掉或改掉。
 IDENTITY_KEYS=frozenset({'FLEET_SECURITY_IDENTITY_DIRECTORY','FLEET_SECURITY_IDENTITY_BUNDLE_SHA256',
                          'FLEET_SECURITY_IDENTITY_OPENBAO_URI'})
 # 服务身份：8 个服务（第一期 Dubbo mTLS）与网关（第二期出站 mTLS 与管理端口 HTTPS）都要本机身份。
@@ -124,7 +125,7 @@ def native_env_contents(values):
     return ''.join(f'{key}="{values[key]}"\n'for key in sorted(values))
 
 def identity_values(values):
-    """服务身份三项的格式：目录是绝对路径，指纹是 64 位小写十六进制，OpenBao 地址是带主机的 https。"""
+    """服务身份三项的格式，给了哪项核哪项：目录是绝对路径，指纹是 64 位小写十六进制，OpenBao 地址是带主机的 https。"""
     directory=values.get('FLEET_SECURITY_IDENTITY_DIRECTORY')
     if directory is not None and not Path(directory).is_absolute():raise EnvironmentError('SERVICE_ENV_VALUES_INVALID')
     fingerprint=values.get('FLEET_SECURITY_IDENTITY_BUNDLE_SHA256')
