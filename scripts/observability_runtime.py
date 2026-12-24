@@ -44,7 +44,7 @@ CONTROLLED_ENV_NAMES = {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"
                         "SECURITY_ACTUATOR_TOKEN", "SPRING_APPLICATION_VERSION", "SPRING_APPLICATION_JSON",
                         "SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_PROFILES_ACTIVE"}
 # 本机托管入口只服务个人开发环境：环境名（也是 Nacos 命名空间与信任域）在这里显式固定并核对，别的环境走服务器部署或
-# Kubernetes，由那边的部署参数给。连哪个环境的五个引导变量（地址、命名空间、分组、账号、口令）不带默认值。
+# Kubernetes，由那边的部署参数给。连哪个环境的引导变量里，地址、命名空间、账号、口令不带默认值，分组不给就是 DEFAULT_GROUP。
 PERSONAL_ENVIRONMENT = "github-dev"
 IDE_IDENTITY_ENV_NAMES = frozenset({"GITHUB_ACTUATOR_TOKEN", "GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_NAMESPACE",
                                    "GITHUB_NACOS_GROUP", "GITHUB_NACOS_USERNAME", "GITHUB_NACOS_PASSWORD"})
