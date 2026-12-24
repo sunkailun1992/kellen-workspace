@@ -33,7 +33,7 @@ class ObservedLauncherTest(unittest.TestCase):
             runtime_env.write_text("".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items()))
             runtime_env.chmod(0o600)
             dev_env = Path(temp) / "dev.env"
-            dev_env.write_text("GITHUB_ACTUATOR_TOKEN=SYNTHETIC_ACTUATOR\n")
+            dev_env.write_text("GITHUB_ACTUATOR_TOKEN=SYNTHETIC_ACTUATOR\nGITHUB_NACOS_NAMESPACE=github-dev\n")
             dev_env.chmod(0o600)
             # 只将官方制品信任摘要替换为本临时合成 Jar 摘要；其余启动器源码原样执行。
             fixture_root = Path(temp) / "launcher"

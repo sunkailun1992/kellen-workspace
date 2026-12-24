@@ -16,7 +16,7 @@ IDE原生开发与服务器Jar入口共用 `scripts/observability_runtime.py` �
 
 观测是可选项。原生运行配置可以一个观测 VM 参数都不挂（agent、隐私扩展、`otel.javaagent.configuration-file`、`spring.config.additional-location` 四项全无），此时服务只用 Nacos 与服务仓库的 `config/application-dev.yml`，Before launch 的 preflight 照常刷新 `service.env`；四项只挂一部分视为配错，以 `IDE_REFERENCE_MISSING` 拒绝。不挂时受管 `application.properties` 不加载，各项按服务自身缺省：Dubbo 端口沿用 `dubbo.yaml` 的 `-1`，日志为 Spring Boot 默认控制台格式，`fleet.observability.enabled` 缺省关闭，独立管理端口不启用，未配置 `security.actuator.token` 时受保护的 Actuator 端点返回 401。
 
-先按 `utils/ops/github-dev/observability/agent-extension/README.md` 准备两个 Git 外制品。私有 runtime env 提供 `OTEL_JAVAAGENT_PATH`、`OTEL_JAVAAGENT_SHA256`、`FLEET_PRIVACY_EXTENSION_PATH`、`FLEET_PRIVACY_EXTENSION_SHA256`、`OTEL_EXPORTER_OTLP_ENDPOINT` 和需要的 `OTEL_EXPORTER_OTLP_HEADERS`；私有 dev env 提供既有 `GITHUB_*` 配置及 `GITHUB_ACTUATOR_TOKEN`。两文件必须由当前用户持有、0600、非 symlink，内容按简单 env 格式解析，不执行 shell。
+先按 `utils/ops/observability/agent-extension/README.md` 准备两个 Git 外制品。私有 runtime env 提供 `OTEL_JAVAAGENT_PATH`、`OTEL_JAVAAGENT_SHA256`、`FLEET_PRIVACY_EXTENSION_PATH`、`FLEET_PRIVACY_EXTENSION_SHA256`、`OTEL_EXPORTER_OTLP_ENDPOINT` 和需要的 `OTEL_EXPORTER_OTLP_HEADERS`；私有 dev env 提供既有 `GITHUB_*` 配置及 `GITHUB_ACTUATOR_TOKEN`。两文件必须由当前用户持有、0600、非 symlink，内容按简单 env 格式解析，不执行 shell。
 
 gateway、ai-agent 的独立管理端口为 `17100`、`17310`。私有 runtime env 必须显式提供 `FLEET_MANAGEMENT_BIND_ADDRESS`，与 NAS Prometheus 目标一致，仅接受明确私网地址；不从 OTLP 出站路由猜入站网卡，不默认绑定所有接口。其它服务沿用受保护 Actuator 入口。
 
@@ -83,7 +83,7 @@ Jar 的 `Start-Class` 必须匹配声明服务，`Implementation-Version` 必须
 
 下述工具供已授权运维验收与进程接管使用；日常开发仍直接点 IDEA 原生 Run/Debug。`scripts/manage-observed.py`用于现有进程的受控替换，不要求先发布远端 Git/Maven。它会先配置私有绑定、完成全部 prepare 和 dry-run，再核对个人 checkout classpath、服务主类、业务/管理端口归属，只对明确选中的旧 PID 发 TERM；超时不强杀。任一 preflight 失败保留旧 JVM。新进程必须通过 health、正确令牌 metrics、无/错令牌拒绝，才记为 verified。
 
-服务仓库根目录的 `config/application-dev.yml`（或 `.yaml`）可保存本机 Nacos 引导值，也兼容既有 `config/application-dev.properties`。托管启动要求已存在的这些文件均由当前用户持有、权限为 `0600` 或 `0400`、已被该服务 Git 仓库忽略且未跟踪。写入 YAML 前先在本机 Git 排除规则中加入对应路径，迁移后将旧 properties 备份到 Spring 搜索路径之外。两种格式同目录共存时，Spring 对同名属性优先使用 properties。仅保留 YAML 时，IDEA 与本地 `bootRun` 的观测准备由 YAML 提供 Nacos 地址、group、账号和密码，并保留受管的 `dev` profile、`github-dev` namespace 和观测参数。服务器 Jar 仍从其独立私有 env 获得 Nacos 设置。
+服务仓库根目录的 `config/application-dev.yml`（或 `.yaml`）可保存本机 Nacos 引导值，也兼容既有 `config/application-dev.properties`。托管启动要求已存在的这些文件均由当前用户持有、权限为 `0600` 或 `0400`、已被该服务 Git 仓库忽略且未跟踪。写入 YAML 前先在本机 Git 排除规则中加入对应路径，迁移后将旧 properties 备份到 Spring 搜索路径之外。两种格式同目录共存时，Spring 对同名属性优先使用 properties。仅保留 YAML 时，IDEA 与本地 `bootRun` 的观测准备由 YAML 提供 Nacos 地址、group、账号和密码，并保留受管的 `dev` profile、命名空间（也就是环境名，本入口固定为 `github-dev`，私有 dev.env 里要写明 `GITHUB_NACOS_NAMESPACE=github-dev`）和观测参数。服务器 Jar 仍从其独立私有 env 获得 Nacos 设置。
 
 ```bash
 python3 scripts/manage-observed.py collector-start --runtime-env /secure/observability.env
@@ -95,7 +95,7 @@ python3 scripts/manage-observed.py start user --replace-pid <已核个人JVM的P
 
 Java 文件日志写入所选 state 目录下的 `logs/`，Boot ECS 保留安全HTTP投影及AI元数据白名单；单服务轮转10MB、保留3期、总上限40MB。不要同步写 NAS 远程文件。Java 在 Mac 运行时，NAS Collector 无法直接读取 Mac 日志，应用主机也需运行文件 Collector；服务器同样复用当地采集器并让 `FLEET_LOG_DIR` 指向所选 state 的 `logs/`。本机入口支持固定官方 `otelcol-contrib 0.164.0`，私有 env 提供 `FLEET_COLLECTOR_PATH`、`FLEET_COLLECTOR_SHA256`、`FLEET_OTLP_TOKEN`；本机数值遥测仅绑定 `127.0.0.1:18888`，不占用现有8888进程。不会自动安装工具、数据库或中间件。
 
-共享 `logging.yml` 固定环境 `github-dev`；prepare 同时设置应用版本和 OTel resource 版本，禁用原始异常 events、重复 metrics/log exporter，并加载隐私扩展。独立管理端口会迁走 health/metrics，业务端口另外核监听 JVM 归属。启动进程不是操作系统自启/守护程序；文件存在、编译成功、IDE配置写入、服务启动、NAS目标UP、ES入库和Jaeger链路需分别验收。
+共享 `logging.yml` 里的环境名在渲染发布时按环境写入（本入口对应 `github-dev`）；prepare 同时设置应用版本和 OTel resource 版本，禁用原始异常 events、重复 metrics/log exporter，并加载隐私扩展。独立管理端口会迁走 health/metrics，业务端口另外核监听 JVM 归属。启动进程不是操作系统自启/守护程序；文件存在、编译成功、IDE配置写入、服务启动、NAS目标UP、ES入库和Jaeger链路需分别验收。
 
 gateway 1.1.7 的统一准备入口成套设置 `gateway.observability.client-span-enabled=true` 与 `otel.instrumentation.reactor-netty-1.0.enabled=false`；其余八服务不增加这两个键。应用开关默认关闭，只有统一入口启用的 Gateway 才接管出站 HTTP span：发送前建立真实 CLIENT 并注入 W3C 身份，在实际 HTTP 请求头写入时同步恢复该 Context，抑制底层重复 CLIENT，并保留自动 SERVER。完整监听响应体完成、活动取消和上游错误，恰好结束一次；已在本地完成的请求不创建出站 CLIENT，尚无上游响应时不虚填 HTTP 状态。不能换成 `otel.instrumentation.reactor-netty.enabled=false` 或 `otel.instrumentation.netty.enabled=false`，也不能只修改成套配置中的一项。原生 IDEA、服务器 Jar 复用同一 preflight，VM、环境变量及业务参数覆盖应用开关或 OTel 选择器会被拒绝。
 
@@ -240,7 +240,7 @@ bash -n scripts/bootstrap.sh scripts/update.sh scripts/status.sh scripts/idea.sh
 WORKSPACE_GRADLE_TESTS=1 python3 -m unittest discover -s tests -p test_composite.py -v
 ```
 
-GitHub Actions在`main`、`test`、`preprod`推送及面向`main`的PR上运行，也支持手动触发，并每天按各仓库最新`main`定时跑一次（UTC 20:00，新加坡时间04:00；各业务仓库推送不会触发本工作流）。CI分别运行脚本测试，以及Gradle临时fixture、真实公开清单下载、离线配置检查（`utils/ops/github-dev/scripts/verify_configuration.py`：环境隔离、配置覆盖、Nacos账号不留默认值、受众、路由与前端路径、Flyway业务表，只读不连远端）、JDK 21下的`verifyWorkspace`和`compileAllJava`。
+GitHub Actions在`main`、`test`、`preprod`推送及面向`main`的PR上运行，也支持手动触发，并每天按各仓库最新`main`定时跑一次（UTC 20:00，新加坡时间04:00；各业务仓库推送不会触发本工作流）。CI分别运行脚本测试，以及Gradle临时fixture、真实公开清单下载、离线配置检查（`utils/ops/scripts/verify_configuration.py`：环境隔离、配置覆盖、Nacos账号不留默认值、受众、路由与前端路径、Flyway业务表，只读不连远端）、JDK 21下的`verifyWorkspace`和`compileAllJava`。
 
 根`compileAllJava`默认只编译Java源码，不运行子仓业务测试、不启动服务、不发布远端制品。编译通过不能代表子仓业务测试通过。IDEA实际导入、业务测试、部署和运行态验收需要分别确认，并以对应仓库本轮实际检查结果为准。
 

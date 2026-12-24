@@ -139,7 +139,8 @@ class ServiceEnvironmentTests(unittest.TestCase):
             self.assertEqual(service.github_environment({'GITHUB_KEYCLOAK_ISSUER_URI':'https://synthetic/realms/github-dev'},name),
                              {'GITHUB_KEYCLOAK_ISSUER_URI':'https://synthetic/realms/github-dev'})
     def test_runtime_environment_holds_only_values_nacos_leaves_to_the_process_environment(self):
-        # Nacos 里只放占位符的 Keycloak 值和登录 Nacos 用的服务账号，只能由进程环境提供；已渲染进 Nacos 的数据库、RocketMQ 等不在此列。
+        # 发布到 Nacos 时保留占位符的值（Keycloak 客户端密钥、模型 key）和登录 Nacos 用的服务账号，只能由进程环境提供；
+        # 已渲染进 Nacos 的数据库、RocketMQ 与共享地址表里的地址（Keycloak 签发地址、模型入口地址等）不在此列。
         raw={'GITHUB_KEYCLOAK_ISSUER_URI':'https://synthetic/realms/github-dev',
              'GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET':'gw','GITHUB_KEYCLOAK_AI_CLIENT_SECRET':'ai',
              'GITHUB_KEYCLOAK_RAG_CLIENT_SECRET':'rag','GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET':'ua',
@@ -147,13 +148,18 @@ class ServiceEnvironmentTests(unittest.TestCase):
              'GITHUB_NACOS_USERNAME':'synthetic-app','GITHUB_NACOS_PASSWORD':'synthetic-app-pass',
              'GITHUB_NACOS_ADMIN_USERNAME':'synthetic-admin','GITHUB_NACOS_ADMIN_PASSWORD':'synthetic-admin-pass',
              'GITHUB_POSTGRESQL_USER_PASSWORD':'rendered','GITHUB_ROCKETMQ_USER_SECRET_KEY':'rendered',
-             'GITHUB_ACTUATOR_TOKEN':'properties-only'}
-        common={'GITHUB_KEYCLOAK_ISSUER_URI','GITHUB_NACOS_USERNAME','GITHUB_NACOS_PASSWORD'}
-        own={'gateway':'GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET','ai':'GITHUB_KEYCLOAK_AI_CLIENT_SECRET',
-             'rag':'GITHUB_KEYCLOAK_RAG_CLIENT_SECRET','user':'GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET'}
+             'GITHUB_ACTUATOR_TOKEN':'properties-only',
+             'GITHUB_GOOGLE_API_KEY':'google','GITHUB_DEEPSEEK_API_KEY':'deepseek','GITHUB_QWEN_API_KEY':'qwen',
+             'GITHUB_RAG_QWEN_API_KEY':'rag-qwen','GITHUB_UNDECLARED_API_KEY':'undeclared',
+             'GITHUB_QWEN_BASE_URL':'rendered','GITHUB_RAG_ENGINE_URL':'rendered'}
+        common={'GITHUB_NACOS_USERNAME','GITHUB_NACOS_PASSWORD'}
+        own={'gateway':{'GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET'},'ai':{'GITHUB_KEYCLOAK_AI_CLIENT_SECRET'},
+             'rag':{'GITHUB_KEYCLOAK_RAG_CLIENT_SECRET','GITHUB_RAG_QWEN_API_KEY'},
+             'user':{'GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET'},
+             'ai-agent':{'GITHUB_GOOGLE_API_KEY','GITHUB_DEEPSEEK_API_KEY','GITHUB_QWEN_API_KEY'}}
         for name in sorted(service.SERVICES):
             values=service.runtime_environment(raw,name)
-            self.assertEqual(set(values),common|({own[name]}if name in own else set()),name)
+            self.assertEqual(set(values),common|own.get(name,set()),name)
             self.assertEqual(values,{key:raw[key]for key in values})
     def test_process_environment_uses_real_child_environment_without_secret_arguments(self):
         source={'PATH':os.defpath,'AI_STORAGE_KEK_B64':'inherited-old','AI_MODELCONTROLPLANE_APIKEY':'inherited-old',

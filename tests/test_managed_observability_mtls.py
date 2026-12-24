@@ -119,7 +119,7 @@ class ManagedMtlsProbeTest(unittest.TestCase):
             (state / "logs").mkdir(parents=True)
             (state / "logs/user.json").write_text("{}\n")
             args = SimpleNamespace(service="user", replace_pid=101, timeout=5, http_mode=mode)
-            environment = {"GITHUB_ACTUATOR_TOKEN": "synthetic"}
+            environment = {"GITHUB_ACTUATOR_TOKEN": "synthetic", "GITHUB_NACOS_NAMESPACE": "github-dev"}
             child = SimpleNamespace(pid=456, poll=lambda: None)
             with patch.object(managed, "ROOT", root), \
                     patch.object(managed, "validate_dev_bootstrap"), \

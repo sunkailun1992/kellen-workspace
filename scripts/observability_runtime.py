@@ -43,15 +43,14 @@ CONTROLLED_ENV_PREFIXES = ("OTEL_", "MANAGEMENT_SERVER_", "LOGGING_", "GITHUB_")
 CONTROLLED_ENV_NAMES = {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "APP_ENV",
                         "SECURITY_ACTUATOR_TOKEN", "SPRING_APPLICATION_VERSION", "SPRING_APPLICATION_JSON",
                         "SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_PROFILES_ACTIVE"}
-IDE_IDENTITY_ENV_NAMES = frozenset({"GITHUB_ACTUATOR_TOKEN", "GITHUB_NACOS_DEV_SERVER_ADDR",
-                                   "GITHUB_NACOS_DEV_USERNAME", "GITHUB_NACOS_DEV_PASSWORD",
-                                   "GITHUB_NACOS_DEV_NAMESPACE", "GITHUB_NACOS_DEV_GROUP",
-                                   "GITHUB_NACOS_DEV_ACCESS_TOKEN"})
+# 本机托管入口只服务个人开发环境：环境名（也是 Nacos 命名空间与信任域）在这里显式固定并核对，别的环境走服务器部署或
+# Kubernetes，由那边的部署参数给。连哪个环境的五个引导变量（地址、命名空间、分组、账号、口令）不带默认值。
+PERSONAL_ENVIRONMENT = "github-dev"
+IDE_IDENTITY_ENV_NAMES = frozenset({"GITHUB_ACTUATOR_TOKEN", "GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_NAMESPACE",
+                                   "GITHUB_NACOS_GROUP", "GITHUB_NACOS_USERNAME", "GITHUB_NACOS_PASSWORD"})
 # 源码工作目录的私有引导 yml 只决定 Nacos 地址与分组这类非机密连接信息。第5阶段 Nacos 开鉴权后，服务账号口令
 # 只有 dev.env 一个私有来源，照常进 application.properties（CLI）与原生 env 文件（IDEA），不在各仓库引导 yml 各存一份。
-LOCAL_NACOS_CONNECTION_KEYS = frozenset({
-    "GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_DEV_SERVER_ADDR", "GITHUB_NACOS_GROUP",
-})
+LOCAL_NACOS_CONNECTION_KEYS = frozenset({"GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_GROUP"})
 REASON_CODES = frozenset({"LAUNCH_BINDING_MISSING", "LAUNCH_BINDING_INVALID", "RUNTIME_PREFLIGHT_FAILED",
                           "IDE_PATH_MACRO_UNSUPPORTED", "IDE_PATH_INVALID", "IDE_FILE_URI_INVALID",
                           "IDE_REFERENCE_MISSING", "IDE_REFERENCE_MISMATCH", "IDE_REFERENCE_DUPLICATE",
@@ -269,7 +268,7 @@ def verified_jar(path_key, digest_key, version, environment=None):
 def runtime_inputs(runtime_env, dev_env):
     environment = private_env(dev_env, ("GITHUB_",))
     environment.update(private_env(runtime_env, ("OTEL_", "FLEET_")))
-    if not environment.get("GITHUB_ACTUATOR_TOKEN") or environment.get("GITHUB_NACOS_DEV_NAMESPACE", "github-dev") != "github-dev":
+    if not environment.get("GITHUB_ACTUATOR_TOKEN") or environment.get("GITHUB_NACOS_NAMESPACE") != PERSONAL_ENVIRONMENT:
         raise ValueError("personal namespace or actuator token invalid")
     agent = verified_jar("OTEL_JAVAAGENT_PATH", "OTEL_JAVAAGENT_SHA256", "2.33.1", environment)
     privacy = verified_jar("FLEET_PRIVACY_EXTENSION_PATH", "FLEET_PRIVACY_EXTENSION_SHA256", "0.1.2", environment)
@@ -391,7 +390,7 @@ def prepare(service, version, runtime_env, dev_env, state_dir, write=True, servi
     if local_nacos_yaml:
         for key in LOCAL_NACOS_CONNECTION_KEYS:
             app.pop(key, None)
-    app.update({"APP_ENV": "dev", "GITHUB_NACOS_DEV_NAMESPACE": "github-dev",
+    app.update({"APP_ENV": "dev", "GITHUB_NACOS_NAMESPACE": PERSONAL_ENVIRONMENT,
                 "security.actuator.token": environment["GITHUB_ACTUATOR_TOKEN"],
                 "spring.application.version": version, "logging.file.name": str(logs / f"{service}.json"),
                 "logging.structured.format.file": "ecs", "logging.structured.format.console": "ecs",
@@ -415,13 +414,13 @@ def prepare(service, version, runtime_env, dev_env, state_dir, write=True, servi
         app.update({"management.server.address": str(address),
                     "management.server.port": "17100" if service == "gateway" else "17310"})
     telemetry = {"otel.javaagent.extensions": str(privacy), "otel.service.name": service,
-                 "otel.resource.attributes": f"service.version={version},deployment.environment.name=github-dev",
+                 "otel.resource.attributes": f"service.version={version},deployment.environment.name={PERSONAL_ENVIRONMENT}",
                  "otel.exporter.otlp.protocol": "http/protobuf",
                  "otel.exporter.otlp.endpoint": environment["OTEL_EXPORTER_OTLP_ENDPOINT"],
                  "otel.exporter.otlp.headers": environment.get("OTEL_EXPORTER_OTLP_HEADERS", ""),
                  "otel.traces.exporter": "otlp", "otel.metrics.exporter": "none", "otel.logs.exporter": "none",
                  "otel.propagators": "tracecontext", "otel.span.event.count.limit": "0",
-                 # 本入口限定个人github-dev；不让远端sampled=0或旧比例静默丢请求。
+                 # 本入口限定个人开发环境；不让远端sampled=0或旧比例静默丢请求。
                  "otel.traces.sampler": "always_on",
                  "otel.bsp.max.queue.size": "256", "otel.bsp.max.export.batch.size": "32",
                  "otel.exporter.otlp.timeout": "1000"}

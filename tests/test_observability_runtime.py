@@ -41,7 +41,7 @@ class RuntimePreparationTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.object(runtime, "PINNED_AGENT_SHA256", self.agent_digest).start()
         self.dev = self.root / "dev.env"
-        self.dev.write_text("GITHUB_ACTUATOR_TOKEN='SYNTHETIC_ACTUATOR_SECRET'\nGITHUB_NACOS_DEV_NAMESPACE=github-dev\n")
+        self.dev.write_text("GITHUB_ACTUATOR_TOKEN='SYNTHETIC_ACTUATOR_SECRET'\nGITHUB_NACOS_NAMESPACE=github-dev\n")
         self.dev.chmod(0o600)
         self.env = self.root / "runtime.env"
         values = {"OTEL_JAVAAGENT_PATH": str(self.agent), "OTEL_JAVAAGENT_SHA256": self.agent_digest,
@@ -78,7 +78,7 @@ class RuntimePreparationTests(unittest.TestCase):
         bootstrap = repo / "config/application-dev.yml"
         bootstrap.parent.mkdir()
         (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
-        bootstrap.write_text("GITHUB_NACOS_DEV_SERVER_ADDR: yaml-fixture\n")
+        bootstrap.write_text("GITHUB_NACOS_SERVER_ADDR: yaml-fixture\n")
         bootstrap.chmod(0o600)
         with self.dev.open("a") as inputs:
             for key in sorted(runtime.LOCAL_NACOS_CONNECTION_KEYS):
@@ -89,7 +89,7 @@ class RuntimePreparationTests(unittest.TestCase):
         for key in runtime.LOCAL_NACOS_CONNECTION_KEYS:
             self.assertNotIn(key + "=", app)
         self.assertIn("APP_ENV=dev", app)
-        self.assertIn("GITHUB_NACOS_DEV_NAMESPACE=github-dev", app)
+        self.assertIn("GITHUB_NACOS_NAMESPACE=github-dev", app)
         self.assertIn("management.server.port=17100", app)
         self.assertIn("security.actuator.token=", app)
         server = runtime.prepare("gateway", "1.1.0", **self.inputs)
@@ -104,14 +104,14 @@ class RuntimePreparationTests(unittest.TestCase):
         bootstrap = repo / "config/application-dev.yml"
         bootstrap.parent.mkdir()
         (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
-        bootstrap.write_text("GITHUB_NACOS_DEV_SERVER_ADDR: yaml-fixture\n")
+        bootstrap.write_text("GITHUB_NACOS_SERVER_ADDR: yaml-fixture\n")
         bootstrap.chmod(0o600)
         return repo
 
     def test_local_yaml_owns_only_nacos_address_and_service_account_comes_from_dev_env(self):
         # Nacos 开鉴权后服务账号口令只有 dev.env 一个私有来源；本地引导 yml 只决定地址与分组，不再各存一份口令。
         self.assertEqual(runtime.LOCAL_NACOS_CONNECTION_KEYS,
-                         frozenset({"GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_DEV_SERVER_ADDR", "GITHUB_NACOS_GROUP"}))
+                         frozenset({"GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_GROUP"}))
         with self.dev.open("a") as inputs:
             inputs.write("GITHUB_NACOS_SERVER_ADDR=legacy-fixture\n"
                          "GITHUB_NACOS_USERNAME=synthetic-app\nGITHUB_NACOS_PASSWORD=SYNTHETIC_APP_PASS\n")
@@ -123,8 +123,9 @@ class RuntimePreparationTests(unittest.TestCase):
         self.assertIn("GITHUB_NACOS_PASSWORD=SYNTHETIC_APP_PASS\n", app)
 
     def test_native_env_file_carries_service_scoped_runtime_values_without_jvm_arguments(self):
-        # IDEA 原生入口不挂 JVM 参数、不加载 application.properties：Nacos 只放占位的 Keycloak 值与 Nacos 服务账号
-        # 只能经原生 env 文件进入服务进程环境；范围与 application.properties 相同，其余 GITHUB_* 照旧只进 properties。
+        # IDEA 原生入口不挂 JVM 参数、不加载 application.properties：发布到 Nacos 时保留占位符的值（Keycloak 客户端密钥、模型 key）
+        # 与 Nacos 服务账号只能经原生 env 文件进入服务进程环境；范围与 application.properties 相同，其余 GITHUB_* 照旧只进
+        # properties。Keycloak 签发地址自 utils 2.6.0 起渲染进 Nacos 的共享地址表，不再经进程环境。
         with self.dev.open("a") as inputs:
             inputs.write("GITHUB_KEYCLOAK_ISSUER_URI=https://keycloak.invalid/realms/github-dev\n"
                          "GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET=SYNTHETIC_GATEWAY_SECRET\n"
@@ -134,16 +135,29 @@ class RuntimePreparationTests(unittest.TestCase):
         gateway = runtime.prepare("gateway", "1.1.0", **self.inputs, local_repo=self.local_bootstrap_repo("gateway"))
         native = Path(gateway["service_env_config"]).read_text()
         self.assertEqual(native, 'GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET="SYNTHETIC_GATEWAY_SECRET"\n'
-                                 'GITHUB_KEYCLOAK_ISSUER_URI="https://keycloak.invalid/realms/github-dev"\n'
                                  'GITHUB_NACOS_PASSWORD="SYNTHETIC_APP_PASS"\n'
                                  'GITHUB_NACOS_USERNAME="synthetic-app"\n')
         self.assertEqual(Path(gateway["service_env_config"]).stat().st_mode & 0o777, 0o600)
         self.assertEqual(gateway["service_env_sha256"], hashlib.sha256(native.encode("utf-8")).hexdigest())
         self.assertNotIn("SYNTHETIC_", json.dumps(gateway))
         report = Path(runtime.prepare("report", "1.1.0", **self.inputs)["service_env_config"]).read_text()
-        self.assertEqual(report, 'GITHUB_KEYCLOAK_ISSUER_URI="https://keycloak.invalid/realms/github-dev"\n'
-                                 'GITHUB_NACOS_PASSWORD="SYNTHETIC_APP_PASS"\n'
+        self.assertEqual(report, 'GITHUB_NACOS_PASSWORD="SYNTHETIC_APP_PASS"\n'
                                  'GITHUB_NACOS_USERNAME="synthetic-app"\n')
+        # 模型 key 发布到 Nacos 时保留占位符，只进声明的消费者；模型入口地址在共享地址表里，不进任何原生 env 文件。
+        with self.dev.open("a") as inputs:
+            inputs.write("GITHUB_QWEN_API_KEY=SYNTHETIC_QWEN_KEY\nGITHUB_RAG_QWEN_API_KEY=SYNTHETIC_RAG_KEY\n"
+                         "GITHUB_QWEN_BASE_URL=https://models.invalid/v1\n")
+        agent = Path(runtime.prepare("ai-agent", "1.1.0", **self.inputs)["service_env_config"]).read_text()
+        self.assertEqual(agent, 'GITHUB_NACOS_PASSWORD="SYNTHETIC_APP_PASS"\n'
+                                'GITHUB_NACOS_USERNAME="synthetic-app"\n'
+                                'GITHUB_QWEN_API_KEY="SYNTHETIC_QWEN_KEY"\n')
+        rag = Path(runtime.prepare("rag", "1.1.0", **self.inputs)["service_env_config"]).read_text()
+        self.assertEqual(rag, 'GITHUB_NACOS_PASSWORD="SYNTHETIC_APP_PASS"\n'
+                              'GITHUB_NACOS_USERNAME="synthetic-app"\n'
+                              'GITHUB_RAG_QWEN_API_KEY="SYNTHETIC_RAG_KEY"\n')
+        report = Path(runtime.prepare("report", "1.1.0", **self.inputs)["service_env_config"]).read_text()
+        self.assertNotIn("SYNTHETIC_QWEN_KEY", report)
+        self.assertNotIn("SYNTHETIC_RAG_KEY", report)
 
     def test_dry_prepare_validates_without_writing(self):
         result = runtime.prepare("rag", "1.1.6", **self.inputs, write=False)
@@ -313,7 +327,11 @@ class RuntimePreparationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     runtime.prepare("ai-agent", "0.2.1", **self.inputs)
                 self.env.write_text(original)
-        self.dev.write_text("GITHUB_ACTUATOR_TOKEN=synthetic\nGITHUB_NACOS_DEV_NAMESPACE=company\n")
+        self.dev.write_text("GITHUB_ACTUATOR_TOKEN=synthetic\nGITHUB_NACOS_NAMESPACE=company\n")
+        with self.assertRaises(ValueError):
+            runtime.prepare("rag", "1.1.6", **self.inputs)
+        # 命名空间（也就是环境名）不带默认值：私有环境文件没写就拒绝，不替调用者当成开发环境。
+        self.dev.write_text("GITHUB_ACTUATOR_TOKEN=synthetic\n")
         with self.assertRaises(ValueError):
             runtime.prepare("rag", "1.1.6", **self.inputs)
         self.env.write_text("JAVA_TOOL_OPTIONS='-javaagent:untrusted.jar'\n")
@@ -451,7 +469,7 @@ class RuntimePreparationTests(unittest.TestCase):
         bootstrap = repo / "config/application-dev.yml"
         bootstrap.parent.mkdir()
         (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
-        bootstrap.write_text("GITHUB_NACOS_DEV_SERVER_ADDR: yaml-fixture\n")
+        bootstrap.write_text("GITHUB_NACOS_SERVER_ADDR: yaml-fixture\n")
         bootstrap.chmod(0o600)
         _, _, after, _ = idea.candidate(self.root, self.inputs)
         path.write_bytes(after)
@@ -479,7 +497,7 @@ class RuntimePreparationTests(unittest.TestCase):
         bootstrap = repo / "config/application-dev.yml"
         bootstrap.parent.mkdir()
         (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
-        bootstrap.write_text("GITHUB_NACOS_DEV_SERVER_ADDR: yaml-fixture\n")
+        bootstrap.write_text("GITHUB_NACOS_SERVER_ADDR: yaml-fixture\n")
         bootstrap.chmod(0o600)
         _, _, after, _ = idea.candidate(self.root, self.inputs)
         receipt = runtime.prepare("gateway", "1.2.3", **self.inputs, local_repo=repo)
@@ -532,7 +550,7 @@ class RuntimePreparationTests(unittest.TestCase):
         for name in ("GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_ACTIONS", "GITHUB_WORKFLOW", "GITHUB_UNRELATED_FUTURE_METADATA"):
             self.assertFalse(runtime.ide_controlled_env_name(name, receipt), name)
         for name in ("GITHUB_CUSTOM_SOURCE_URL", "github.custom-source.url", "GITHUB_ACTUATOR_TOKEN",
-                     "github.actuator.token", "GITHUB_NACOS_DEV_PASSWORD", "github.nacos.dev.server-addr",
+                     "github.actuator.token", "GITHUB_NACOS_PASSWORD", "github.nacos.server-addr", "GITHUB_NACOS_NAMESPACE",
                      "OTEL_EXPORTER_OTLP_ENDPOINT", "otel.exporter.otlp.headers", "MANAGEMENT_SERVER_PORT",
                      "LOGGING_FILE_NAME", "security.actuator.token", "SPRING_APPLICATION_VERSION",
                      "SPRING_CONFIG_IMPORT", "JAVA_TOOL_OPTIONS"):

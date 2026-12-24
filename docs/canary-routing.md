@@ -1,6 +1,6 @@
 # Gateway 与 Dubbo 灰度配置与验收
 
-默认关闭。各环境独立密钥，启动参数和 Nacos 只引用密钥管理器注入的 `TRAFFIC_CANARY_SIGNING_KEY`。个人 github-dev 本机灰度是例外：密钥放在私有 `dev.env` 的 `GITHUB_PERSONAL_CANARY_SIGNING_KEY`，发布时渲染写入 Nacos `local-canary.yaml`，缺失则渲染失败、不发布空密钥（见 `utils/ops/github-dev/README.md`）。稳定实例继续用原服务名与无标签 RPC。灰度 HTTP 实例注册到同一 namespace，服务名使用 `<稳定服务名>-canary-<标签>`。灰度 RPC 实例保留同一业务接口，按发布组使用静态标签。
+默认关闭。各环境独立密钥，启动参数和 Nacos 只引用密钥管理器注入的 `TRAFFIC_CANARY_SIGNING_KEY`。个人 github-dev 本机灰度是例外：密钥放在私有 `dev.env` 的 `GITHUB_PERSONAL_CANARY_SIGNING_KEY`，发布时渲染写入 Nacos `local-canary.yaml`，缺失则渲染失败、不发布空密钥（见 `utils/ops/README.md`）。稳定实例继续用原服务名与无标签 RPC。灰度 HTTP 实例注册到同一 namespace，服务名使用 `<稳定服务名>-canary-<标签>`。灰度 RPC 实例保留同一业务接口，按发布组使用静态标签。
 
 ## 入口和下游
 

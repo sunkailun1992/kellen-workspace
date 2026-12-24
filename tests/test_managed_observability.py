@@ -157,6 +157,7 @@ class ManagedObservabilityTest(unittest.TestCase):
             self.write_bootstrap(root / "ai-agent", "yml")
             args = SimpleNamespace(service="ai-agent", replace_pid=123, timeout=1)
             environment = {"GITHUB_ACTUATOR_TOKEN": "synthetic", "FLEET_MANAGEMENT_BIND_ADDRESS": "10.0.0.9"}
+            environment["GITHUB_NACOS_NAMESPACE"] = "github-dev"
             with patch.object(managed, "ROOT", root), patch.object(managed, "listener", return_value=[]), \
                     patch.object(managed, "launch_preflight", side_effect=ValueError("rejected full runtime")), \
                     patch.object(managed, "stop_owned") as stop:
@@ -182,6 +183,7 @@ class ManagedObservabilityTest(unittest.TestCase):
             state.mkdir()
             args = SimpleNamespace(service="ai-agent", replace_pid=101, timeout=1)
             environment = {"GITHUB_ACTUATOR_TOKEN": "synthetic", "FLEET_MANAGEMENT_BIND_ADDRESS": "10.0.0.9"}
+            environment["GITHUB_NACOS_NAMESPACE"] = "github-dev"
             with patch.object(managed, "ROOT", root), \
                     patch.object(managed, "validate_dev_bootstrap"), \
                     patch.object(managed, "listener", side_effect=lambda port: [999] if port == 17310 else [101]), \
@@ -201,6 +203,7 @@ class ManagedObservabilityTest(unittest.TestCase):
             (state / "logs/ai-agent.json").write_text("{}\n")
             args = SimpleNamespace(service="ai-agent", replace_pid=100, timeout=1)
             environment = {"GITHUB_ACTUATOR_TOKEN": "synthetic", "FLEET_MANAGEMENT_BIND_ADDRESS": "10.0.0.9"}
+            environment["GITHUB_NACOS_NAMESPACE"] = "github-dev"
             management_checks = iter([[], [999]])
             def listeners(port):
                 return next(management_checks, [999]) if port == 17310 else [101]
@@ -241,7 +244,8 @@ class ManagedObservabilityTest(unittest.TestCase):
             args = SimpleNamespace(service="ai-agent", replace_pid=123, timeout=1)
             with patch.object(managed, "ROOT", root), patch.object(managed, "stop_owned") as stop:
                 with self.assertRaises(ValueError):
-                    managed.service_start(args, {"GITHUB_ACTUATOR_TOKEN": "synthetic"}, root / "state")
+                    environment = {"GITHUB_ACTUATOR_TOKEN": "synthetic", "GITHUB_NACOS_NAMESPACE": "github-dev"}
+                    managed.service_start(args, environment, root / "state")
                 stop.assert_not_called()
 
     def test_same_main_class_outside_personal_checkout_is_never_stopped(self):

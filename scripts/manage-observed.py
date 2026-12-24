@@ -17,8 +17,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from observability_runtime import (SAFE_FIELDS, checkout_version, configure_binding, load_binding, prepare,
-                                   secure_directory, validate_dev_bootstrap)
+from observability_runtime import (PERSONAL_ENVIRONMENT, SAFE_FIELDS, checkout_version, configure_binding, load_binding,
+                                   prepare, secure_directory, validate_dev_bootstrap)
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICES = {
@@ -33,7 +33,7 @@ SERVICES = {
     "gateway": (7100, "com.kellen.GatewayApplication"),
 }
 # 服务身份第二期：HTTP 模式不是 off 时，管理端口是 HTTPS，探测出示 dev-tools 证书（私有工具 dev_tools_cert.py 签发）。
-TRUST_DOMAIN = "github-dev"
+TRUST_DOMAIN = PERSONAL_ENVIRONMENT
 HTTP_MODES = ("off", "permissive", "strict")
 # dev-tools 证书剩余不足一小时就不用（设计：脚本运行前先取一张新证书）
 DEV_TOOLS_MINIMUM_SECONDS = 3600
@@ -125,7 +125,7 @@ def spiffe_ids(peer):
 
 
 def https_status(url, token, tls, identity):
-    """建连后先核对对端证书恰好是 spiffe://github-dev/<identity>，不是就不发请求（运维令牌不交给冒名者）。"""
+    """建连后先核对对端证书恰好是 spiffe://<信任域>/<identity>，不是就不发请求（运维令牌不交给冒名者）。"""
     parts = urlsplit(url)
     connection = http.client.HTTPSConnection(parts.hostname, parts.port, context=tls, timeout=3)
     try:
@@ -178,9 +178,9 @@ def service_start(args, environment, state):
     repo = ROOT / service
     validate_dev_bootstrap(repo)
     token = environment.get("GITHUB_ACTUATOR_TOKEN")
-    if not token or environment.get("GITHUB_NACOS_DEV_NAMESPACE", "github-dev") != "github-dev":
+    if not token or environment.get("GITHUB_NACOS_NAMESPACE") != PERSONAL_ENVIRONMENT:
         raise ValueError("personal namespace or actuator token invalid")
-    environment.update(APP_ENV="dev", GITHUB_NACOS_DEV_NAMESPACE="github-dev", SECURITY_ACTUATOR_TOKEN=token,
+    environment.update(APP_ENV="dev", GITHUB_NACOS_NAMESPACE=PERSONAL_ENVIRONMENT, SECURITY_ACTUATOR_TOKEN=token,
                        LOGGING_FILE_NAME=str(state / "logs" / f"{service}.json"),
                        LOGGING_STRUCTURED_FORMAT_FILE="ecs", LOGGING_STRUCTURED_FORMAT_CONSOLE="ecs",
                        LOGGING_STRUCTURED_JSON_INCLUDE=SAFE_FIELDS,
@@ -303,7 +303,7 @@ def collector_start(environment, state):
     if digest != environment["FLEET_COLLECTOR_SHA256"] or digest != PINNED_COLLECTOR_SHA256:
         raise ValueError("collector binary checksum mismatch")
     offsets = collector_offsets(state)
-    config = (ROOT / "utils/ops/github-dev/observability/collector-agent.yaml").resolve()
+    config = (ROOT / "utils/ops/observability/collector-agent.yaml").resolve()
     environment["FLEET_LOG_DIR"] = str(state / "logs")
     environment["FLEET_LOG_STATE_DIR"] = str(offsets)
     # 只绑定本机专用遥测端口，不占用已有工具常用的 8888，也不修改其它监听者。
