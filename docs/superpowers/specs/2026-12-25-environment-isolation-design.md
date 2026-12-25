@@ -6,6 +6,8 @@
 - 配套：第四项见 `2026-12-25-image-delivery-and-k8s-design.md`，它的部署清单按本稿的环境契约取名。
 - 前情：12-08 的主流调研记在 LLM-Wiki `个人区/编程/wiki/queries/2026-12-08-个人Java补一轮兼容性实测与6阶段外缺口主流调研记忆.md`。
 
+> 修订（2026-12-25 10:07，新加坡时间）：维护者改定——Nacos 的地址、命名空间、账号、口令写回各服务三个 profile 的引导配置当缺省值（dev 连 `github-dev`、test 连 `github-test`、prod 连 `github-prod`，同名变量可以覆盖）。本稿“服务不认 dev、引导配置不带默认值”这一条（原则 3、引导配置一节与“执行者定的事”第 2 条）到此为止；环境名参数化、每个 profile 只连自己的环境、部署时用变量选环境这几点不变。现行写法以 utils 的 `docs/ai-coding/ENVIRONMENT_CONFIG_SPEC.md` 为准。
+
 ## 意图
 
 现在只有一个环境 `github-dev`，这个名字写死在 Nacos 模板、发布脚本、Terraform、服务的引导配置和启动脚本里。后果有三个：

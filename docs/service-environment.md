@@ -103,7 +103,7 @@ IntelliJ IDEA 官方支持 Application/Spring Boot 的原生 env 文件，无需
 
 Nacos 里的 `${GITHUB_KEYCLOAK_*_CLIENT_SECRET}`、模型 key 与应用 yml 里的 `${GITHUB_NACOS_SERVER_ADDR}`、`${GITHUB_NACOS_NAMESPACE}`、`${GITHUB_NACOS_USERNAME}` 等占位符在三种入口里按同一个名字解析，本机文件只是给这些名字赋值，不引入只有本机才认的配置键。
 
-缺值时不一定有点名变量的报错：Spring 在加载配置、绑定属性时遇到解析不了的占位符会原样留着，Nacos 客户端拿到的是 `${…}` 这段字面量。地址、命名空间、账号或口令缺了，服务连不上 Nacos 或取配置被拒，启动失败；看到这类间接的报错，先核对这几个变量给没给。分组不给就是 `DEFAULT_GROUP`。变量设成空串不算没给：不报错，Nacos 客户端把空地址回落到本机的 8848 端口、把空命名空间当成 public，所以私有文件与环境里不要留空的键。`application-*.yml` 里 `${GITHUB_NACOS_USERNAME:nacos}` 这类默认值已在第5阶段任务 23 删除，缺值不会静默回落到默认账号。
+2026-12-25 起各服务的 `application-<profile>.yml` 给地址、命名空间、账号、口令带缺省值（dev 连 `github-dev`、test 连 `github-test`、prod 连 `github-prod`；prod 的口令没有缺省值），拉下代码就能启动；本机入口给的同名变量优先于缺省值，所以只改 yml 里的缺省值时要同时改掉私有的那一份。没有缺省值的变量缺了时不一定有点名变量的报错：Spring 在加载配置、绑定属性时遇到解析不了的占位符会原样留着，Nacos 客户端拿到的是 `${…}` 这段字面量。地址、命名空间、账号或口令缺了，服务连不上 Nacos 或取配置被拒，启动失败；看到这类间接的报错，先核对这几个变量给没给。分组不给就是 `DEFAULT_GROUP`。变量设成空串不算没给：不报错，Nacos 客户端把空地址回落到本机的 8848 端口、把空命名空间当成 public，所以私有文件与环境里不要留空的键。`application-*.yml` 里 `${GITHUB_NACOS_USERNAME:nacos}` 这类默认值已在第5阶段任务 23 删除；现在的缺省账号是各环境的应用账号 `<环境名>-app`，不是管理员。
 
 Keycloak 的 HTTPS 证书由 mkcert 本地 CA 签发：网关启动时就要取发现文档，资源服务器首个请求取公钥，运行服务的 JDK 必须信任这个根证书。本机 Zulu 21 已由 `mkcert -install` 写入；Jar 换到别的机器或以后做镜像时，要把同一个根证书导入那里的 JDK 信任库（镜像里在构建时导入），或改用正式 CA 证书。它不是配置键，同样跟着部署环境走。
 
