@@ -112,6 +112,64 @@ class WorkspaceTests(unittest.TestCase):
         for branch in ('test', 'preprod'):
             self.git('show-ref', '--verify', 'refs/remotes/origin/' + branch, cwd=child)
 
+    def push_branch(self, name, branch):
+        """Push a branch with its own commit and return that commit."""
+        seed = self.seeds[name]
+        self.git('switch', '-c', branch, cwd=seed)
+        (seed / 'branch.txt').write_text('branch work\n')
+        self.git('add', '.', cwd=seed)
+        self.git('commit', '-m', 'branch work', cwd=seed)
+        self.git('push', 'origin', branch, cwd=seed)
+        commit = self.git('rev-parse', 'HEAD', cwd=seed)
+        self.git('switch', 'main', cwd=seed)
+        return commit
+
+    def test_bootstrap_branch_is_used_where_it_exists_and_main_elsewhere(self):
+        commit = self.push_branch('alpha', 'feature/x')
+        rows = self.cli('bootstrap', '--branch', 'feature/x')['repositories']
+        self.assertEqual([(row['state'], row['branch'], row['ahead'], row['behind']) for row in rows],
+                         [('cloned', 'feature/x', 0, 0), ('cloned', 'main', 0, 0)])
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.root / 'alpha'), commit)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.root / 'beta'),
+                         self.git('rev-parse', 'HEAD', cwd=self.seeds['beta']))
+
+    def test_bootstrap_branch_needs_the_whole_name_to_match(self):
+        # git ls-remote lists this reference for feature/x as well, because it ends the same way.
+        self.push_branch('alpha', 'archive/refs/heads/feature/x')
+        rows = self.cli('bootstrap', '--only', 'alpha', '--branch', 'feature/x')['repositories']
+        self.assertEqual((rows[0]['state'], rows[0]['branch']), ('cloned', 'main'))
+
+    def test_bootstrap_branch_does_not_fall_back_to_main_without_an_answer(self):
+        (self.base / 'alpha.git').rename(self.base / 'moved.git')
+        rows = self.cli('bootstrap', '--branch', 'feature/x', code=1)['repositories']
+        self.assertEqual([row['state'] for row in rows], ['error', 'cloned'])
+        self.assertEqual(rows[0]['error'], 'Git operation failed (ls-remote).')
+        self.assertFalse((self.root / 'alpha').exists())
+
+    def test_bootstrap_branch_never_switches_an_existing_checkout(self):
+        self.push_branch('alpha', 'feature/x')
+        self.cli('bootstrap', '--only', 'alpha')
+        row = self.cli('bootstrap', '--only', 'alpha', '--branch', 'feature/x')['repositories'][0]
+        self.assertEqual((row['state'], row['branch']), ('existing', 'main'))
+
+    def test_bootstrap_branch_dry_run_reports_the_choice_without_cloning(self):
+        self.push_branch('alpha', 'feature/x')
+        rows = self.cli('bootstrap', '--branch', 'feature/x', '--dry-run')['repositories']
+        self.assertEqual([row['selected_branch'] for row in rows], ['feature/x', 'main'])
+        self.assertFalse((self.root / 'alpha').exists())
+        self.assertNotIn('selected_branch', self.cli('bootstrap', '--dry-run')['repositories'][0])
+
+    def test_bootstrap_branch_rejects_unsafe_names_and_other_commands(self):
+        for name in ('', '-x', '/x', 'x/', 'a b', 'a..b', 'x.lock', 'x:y', 'x*', 'x' * 201):
+            with self.subTest(name=name):
+                result = self.cli('bootstrap', '--branch=' + name, code=1)
+                self.assertEqual((result['error'], result['repositories']), ('Invalid branch name.', []))
+        for arguments in (('update', '--branch', 'x'), ('status', '--branch', 'x'),
+                          ('bootstrap', '--branch', 'x', '--reuse-existing', '.')):
+            with self.subTest(arguments=arguments):
+                self.assertIn('--branch is only valid', self.cli(*arguments, code=1)['error'])
+        self.assertFalse((self.root / 'alpha').exists())
+
     def test_only_and_dry_run_are_nonmutating(self):
         self.cli('bootstrap', '--only', 'alpha', '--dry-run')
         self.assertFalse((self.root / 'alpha').exists())

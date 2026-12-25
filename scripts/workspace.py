@@ -139,6 +139,25 @@ def local_state(path, repo):
                 tracking=remote_ref if exists else None)
 
 
+def validate_branch(root, value):
+    """Accept a plain branch name only, never an option, a pattern or a revision expression."""
+    if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,199}', value)
+            or git(root, 'check-ref-format', 'refs/heads/' + value, optional=True).returncode):
+        raise WorkspaceError('Invalid branch name.')
+
+
+def select_branch(root, repo, branch):
+    """Use the requested branch where the remote has it, otherwise the manifest branch."""
+    ref = 'refs/heads/' + branch
+    result = git(root, 'ls-remote', '--exit-code', repo['url'], ref, optional=True)
+    # 2 means the remote answered and has no such reference. Anything else is not an answer.
+    if result.returncode not in (0, 2):
+        raise WorkspaceError('Git operation failed (ls-remote).')
+    # ls-remote matches the end of a reference, so compare the whole name.
+    names = [line.split('\t', 1)[-1] for line in result.stdout.splitlines()]
+    return dict(repo, branch=branch) if ref in names else repo
+
+
 def bootstrap(root, repo, args):
     path = root / repo['name']
     if os.path.lexists(path):
@@ -152,8 +171,11 @@ def bootstrap(root, repo, args):
         if not args.dry_run:
             path.symlink_to(source.resolve(), target_is_directory=True)
         return dict(state='planned' if args.dry_run else 'linked', action='symlink')
+    if args.branch is not None:
+        repo = select_branch(root, repo, args.branch)
     if args.dry_run:
-        return dict(state='planned', action='clone')
+        planned = dict(state='planned', action='clone')
+        return planned if args.branch is None else dict(planned, selected_branch=repo['branch'])
     # Clone into an owned temporary location; failure never leaves a partial child.
     temporary = Path(tempfile.mkdtemp(prefix='.workspace-clone-', dir=root))
     try:
@@ -656,6 +678,8 @@ def main(argv=None):
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--json', action='store_true', dest='json_output')
     parser.add_argument('--reuse-existing', metavar='PATH')
+    parser.add_argument('--branch', metavar='NAME',
+                        help='bootstrap: clone this branch where the remote has it, main elsewhere')
     argv = sys.argv[1:] if argv is None else argv
     json_output = '--json' in argv
     result = dict(command=None, dry_run='--dry-run' in argv, repositories=[])
@@ -665,6 +689,10 @@ def main(argv=None):
         result['command'] = args.command
         if args.reuse_existing is not None and args.command != 'bootstrap':
             raise WorkspaceError('--reuse-existing is only valid for bootstrap.')
+        if args.branch is not None:
+            if args.command != 'bootstrap' or args.reuse_existing is not None:
+                raise WorkspaceError('--branch is only valid for bootstrap without --reuse-existing.')
+            validate_branch(ROOT, args.branch)
         repos = load_manifest(ROOT)
         active_repos = repos
         if args.only:
@@ -710,7 +738,7 @@ def main(argv=None):
                 details += ['branch=' + (row['branch'] or 'detached'), 'sha=' + row['sha'],
                             'dirty=' + str(row['dirty']).lower(), 'ahead=' + str(row['ahead']),
                             'behind=' + str(row['behind'])]
-            details += [row[key] for key in ('reason', 'error') if key in row]
+            details += [row[key] for key in ('selected_branch', 'reason', 'error') if key in row]
             print(row['name'] + ': ' + ' '.join(details))
         if 'idea' in result:
             print('idea: ' + result['idea']['state'])

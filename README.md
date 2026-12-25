@@ -154,6 +154,15 @@ cd kellen-workspace
 
 部分下载适合单独查看项目；根Gradle统一导入要求清单中的11个Java项目全部存在。`--json`输出一个JSON对象，适用于自动化调用。
 
+一起验证跨几个仓库的同名分支时，用`--branch NAME`下载：
+
+```bash
+./scripts/bootstrap.sh --branch codex/example --dry-run
+./scripts/bootstrap.sh --branch codex/example
+```
+
+远端有这个分支的项目检出它，没有的检出`main`。先向远端核实；远端没有答复时该项目报错，不会悄悄退回`main`。只影响新下载的目录，已存在的目录不切换分支；不能与`--reuse-existing`同用。
+
 ## 状态与安全更新
 
 ```bash
@@ -240,9 +249,11 @@ bash -n scripts/bootstrap.sh scripts/update.sh scripts/status.sh scripts/idea.sh
 WORKSPACE_GRADLE_TESTS=1 python3 -m unittest discover -s tests -p test_composite.py -v
 ```
 
-GitHub Actions在`main`、`test`、`preprod`推送及面向`main`的PR上运行，也支持手动触发，并每天按各仓库最新`main`定时跑一次（UTC 20:00，新加坡时间04:00；各业务仓库推送不会触发本工作流）。CI分别运行脚本测试，以及Gradle临时fixture、真实公开清单下载、离线配置检查（`utils/ops/scripts/verify_configuration.py`：环境隔离、配置覆盖、Nacos账号不留默认值、受众、路由与前端路径、Flyway业务表，只读不连远端）、JDK 21下的`verifyWorkspace`和`compileAllJava`。
+GitHub Actions在`main`、`test`、`preprod`推送及面向`main`的PR上运行，也支持手动触发，并每天按各仓库最新`main`定时跑一次（UTC 20:00，新加坡时间04:00；各业务仓库推送不会触发本工作流）。CI分别运行脚本测试，以及Gradle临时fixture、真实公开清单下载、离线配置检查（`utils/ops/scripts/verify_configuration.py`：环境隔离、配置覆盖、引导配置里Nacos连接的缺省值（每个profile只连自己的环境，账号是应用账号，9个服务一致）、受众、路由与前端路径、Flyway业务表，只读不连远端）、JDK 21下的`verifyWorkspace`和`compileAllJava`。
 
 根`compileAllJava`默认只编译Java源码，不运行子仓业务测试、不启动服务、不发布远端制品。编译通过不能代表子仓业务测试通过。IDEA实际导入、业务测试、部署和运行态验收需要分别确认，并以对应仓库本轮实际检查结果为准。
+
+`.github/workflows/e2e.yml`是另一条流水线：在一次性的执行器上从零装中间件、构建9个服务的镜像，再分别装进kind集群和服务器用的Compose编排，逐层冒烟。它证明了什么、没证明什么、本地怎么照着跑，见[docs/e2e.md](docs/e2e.md)。
 
 ## 本机文件与隐私
 

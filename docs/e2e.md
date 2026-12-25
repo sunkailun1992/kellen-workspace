@@ -1,0 +1,161 @@
+# 端到端冒烟
+
+`.github/workflows/e2e.yml` 在一次性的 GitHub 托管执行器上，从空机器开始装一整套中间件、构建 9 个服务的镜像，再把同一批镜像分别装进 kind 集群和服务器用的 Compose 编排，逐层冒烟。脚本都在 `scripts/e2e/`，只用 Python 标准库；中间件编排、chart、服务器编排、镜像的 Dockerfile 都取自 `utils/ops/`，这里只负责调用和核对。
+
+不用任何仓库密文，不推送镜像。口令、密钥、测试用户都在执行器上随机生成，跟着机器一起销毁。
+
+## 三个任务
+
+| 任务 | 做什么 | 脚本 |
+|---|---|---|
+| `build` | 按分支下载清单里的全部仓库；用根组合构建打出 9 个可部署的 jar；构建 9 个 `linux/amd64` 镜像，打成一个包交给后两个任务 | `images.py jars`、`images.py build` |
+| `kind` | 建集群；装中间件并让 OpenBao 接受这个集群的 ServiceAccount 令牌；两个方向各试连一遍（集群节点到每个中间件端口，OpenBao 回到集群 API）；装镜像；用 `helm` 装 chart，分批等就绪；冒烟；三条反向用例 | `cluster.py`、`environment.py --kubernetes`、`deploy.py kind`、`smoke.py kind`、`negative.py` |
+| `server` | 装中间件；给 9 个服务各登记一份 AppRole 身份；起服务器编排，分批等就绪；冒烟 | `environment.py`、`deploy.py server`、`smoke.py server` |
+
+`kind` 与 `server` 各自起一套中间件，互不依赖。两者用的 `utils` 固定在 `build` 任务取到的那个提交，镜像和编排不会错位。
+
+服务分四批启动（先 user，最后 ai-agent 与 gateway），每个 JVM 限 768 MiB：执行器只有 4 核、16 GB 内存。启动过程中重启过一次也算没通过，冒烟要的是一次启动成功。
+
+## 什么时候跑、用哪个分支
+
+- 推送本仓库的任意分支，改到 `e2e.yml`、`scripts/e2e/` 或 `scripts/workspace.py` 时自动跑。
+- 其它仓库的推送不会触发它。要验证那边的分支，手动触发并填分支名：`gh workflow run e2e.yml --ref main -f branch=<分支名>`。工作流进了默认分支之后才能手动触发。
+- 各仓库有这个分支就用它，没有就用 `main`；留空时用触发所在的分支名。`build` 任务的日志逐个仓库列出实际用了哪个分支、哪个提交。
+- 本仓库自己的脚本用的是触发时选的 `--ref`，不受 `branch` 影响。
+
+## 证明了什么
+
+1. 只拷 `utils/ops/compose/middleware/` 这个目录，就能在一台全新的 Linux 上装起核心中间件；再用 utils 检出里的脚本建好一个叫 `github-ci` 的环境（数据库、消息主题与账号、Keycloak 域、OpenBao 的 PKI 与角色、Nacos 的两个分组），发布后逐份比对一致。环境名与 profile（`test`）不同名：`test` 的引导配置缺省连 `github-test`，这里由部署清单给的同名变量改连 `github-ci`。
+2. 9 个服务的同一批镜像在两种部署形态下都能启动并就绪，差别只在注入的环境变量和挂载的文件。
+3. 集群一侧：chart 在强制 `restricted` 的命名空间里装得起来；每个服务凭自己的 ServiceAccount 令牌领到证书，由集群外的 OpenBao 回调集群审核。
+4. 服务器一侧：每个服务凭登记好的 AppRole 领到证书。
+5. 带令牌的请求能走完整条路：Keycloak 签发令牌，网关校验并转发，user 返回这个用户的资源；message 收到请求后再经 RPC 向 user 取用户上下文，返回未读数。策略文件里 HTTP 与 RPC 都是 `strict`，这条路上服务之间全是双向 TLS。
+6. 三条反向用例，见下文。
+
+中间件“同一条命令再跑一遍没有任何变更”由 utils 的 `middleware-rehearsal.yml` 证明，不在这里重复。
+
+## 没证明什么
+
+### 给了占位值或关掉的外部依赖
+
+占位值都写在 `scripts/e2e/environment.py`。`.invalid` 是保留域名，永远解析不出来，流水线因此不会向外部的模型服务发出一个请求。服务用占位值起得来，不等于对应的功能验证过。
+
+| 输入 | 给的值 | 因此没有验证 |
+|---|---|---|
+| `GITHUB_GOOGLE_BASE_URL`、`GITHUB_DEEPSEEK_BASE_URL`、`GITHUB_QWEN_BASE_URL`，`GITHUB_GOOGLE_API_KEY`、`GITHUB_DEEPSEEK_API_KEY`、`GITHUB_QWEN_API_KEY` | 不存在的地址、不是密钥的字样 | ai-agent 的任何模型调用 |
+| `GITHUB_RAG_QWEN_BASE_URL`、`GITHUB_RAG_QWEN_API_KEY` | 同上 | rag 的向量化 |
+| `GITHUB_QDRANT_HOST`、`GITHUB_QDRANT_PORT` | 不用给：utils 按服务器参数文件算出来，指向这台执行器；可选分组 `vector` 没有启用，那个端口上没有服务 | 向量写入与检索 |
+| `GITHUB_RAG_ENGINE_URL` | 不给，即没有检索引擎 | 文档解析、混合检索、重排 |
+| `GITHUB_GATEWAY_PUBLIC_URL`、`GITHUB_ADMIN_WEB_ORIGINS` | 不存在的地址 | 浏览器登录、跨域、写给外部调用方的地址能不能用 |
+| `GITHUB_MYBATIS_GRANT`、`GITHUB_MYBATIS_LICENSE` | 不给 | 需要授权的数据层功能 |
+| `AI_STORAGE_*`、`AI_MODELCONTROLPLANE_*` | 不给 | 对象存储上传下载、模型目录 |
+| OpenTelemetry agent | 镜像里带着，没有开 | 链路与日志的导出、日志索引查询 |
+
+`GITHUB_FLEET_HTTP_ANONYMOUS_PROBES` 设成 `true`，让探针与健康检查不带证书就能打存活、就绪两个端点。
+
+### 没有覆盖的场景
+
+- 全局事务：没有一个请求开过，服务有没有连上 Seata 也没有单独核对。
+- 消息：测试用户直接写进数据库，不经过 user 的建号流程，也就没有发过“账号已创建”那条消息。
+- 每个服务一个副本、集群一个节点：滚动升级、多副本、节点故障、容量都没有验证。
+- 证书续期：证书寿命 24 小时，冒烟只有几十分钟，等不到。
+- 只有 `linux/amd64`：`arm64` 镜像由 utils 的 `service-image.yml` 在 `main` 上构建，没有在这里启动过。
+- 网关主端口是明文，前面的 HTTPS 入口由部署方负责，不在范围内。
+- 中间件用的是 `linux` 那份参数样例，`nas` 那份没有验证。
+
+## 三层冒烟
+
+| 层 | 核对 |
+|---|---|
+| 一 | 9 个服务全部就绪，启动以来没有重启过 |
+| 二 | 不带令牌经网关请求 `/auth/current/resources`，回 401 |
+| 三 | 带令牌经网关请求 `/auth/current/resources`（user）与 `/message/messages/user-messages/current/unread-count?tenantId=100`（message），都成功，且响应里有该有的内容 |
+
+### 第三层的测试用户怎么来
+
+`smoke.py` 每次随机生成，先写进工作目录的 `seed.json`（0600）再使用：
+
+| 步骤 | 做法 | 依据 |
+|---|---|---|
+| 管理令牌 | 中间件编排建的引导客户端 `fleet-bootstrap`，在 `master` 域走客户端凭据 | `utils/ops/compose/middleware/` 的参数文件 |
+| 临时客户端 | 机密客户端，只开密码模式，缺省作用域只给 `basic` 与 `github-api` | `utils/ops/keycloak/terraform/scopes.tf`：受众与 `user_id` 声明都由 `github-api` 给。Keycloak 25 起 `sub` 声明由 `basic` 给 |
+| Keycloak 用户 | 带属性 `user_id`，资料给全，口令不是临时的 | `utils/ops/keycloak/terraform/user_profile.tf`：`user_id` 只许管理员写。资料不全或口令是临时的，密码模式会被拒 |
+| 业务用户 | 往 user 的库里写三行：用户、与租户 `100` 的关系、角色 `r_admin_100` | user 的 `V1__baseline.sql`：租户 `100`、这个角色和它的权限 `user:auth:resources` 是基线自带的，但基线不建任何人员账号；V6 起用户按 `idp_subject` 对应 Keycloak 主体 |
+
+密码模式只在这里用。它不符合 [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700#section-2.4) 对正式客户端的要求，仓库里的 Terraform 不给任何客户端开；这里的客户端名字随机、只在一次性的 Keycloak 里存在。换成授权码流程需要浏览器，网关登录页因此不在证明范围内。
+
+## 三条反向用例
+
+只在 `kind` 里跑。每条都带正向对照，因为单看“被拒”说明不了原因：地址写错、令牌过期、接口不存在都会被拒。
+
+| 用例 | 应该看到 | 对照 |
+|---|---|---|
+| 带有效用户令牌、不带客户端证书，直连 message 的业务接口 | 403 | 同一条连接方式打存活探针，回 200；同一个接口经网关刚刚成功过 |
+| 用 message 的 ServiceAccount 令牌登录 OpenBao 的 `user` 角色；登录成 `message` 之后再去签 `user` 的证书 | 登录被拒；签发回 403 | 登录 `message` 角色成功；用同一份无效的证书请求签 `message` 的证书，回 400，说明已经过了授权 |
+| 照抄 report 的 Pod，只把 Nacos 命名空间换成不存在的 | 非 0 退出，日志点到取不到的必需配置 | 正在运行的 report：同一份模板、同一个账号，命名空间写对就已经就绪 |
+
+## 没通过时看哪里
+
+1. 失败的那一步最后会写 `没有通过：……`，点名是哪个服务、什么原因；外部命令的输出跟在后面，私有值已经遮掉。
+2. 构建产物 `kind-diagnostics`、`server-diagnostics` 保留 7 天：`middleware/` 是中间件的状态与日志，`services/` 是 9 个服务的。集群那份另有事件、节点与 `describe` 的输出，以及重启前那个容器的日志。
+3. 遮值的规则只有一份，在 `utils/ops/tests/rehearsal_checks.py`：参数文件里的私有值、OpenBao 的初始化产出、测试用户与服务身份都会换成 `<已遮:名字>`。产物里只有 `not-collected.txt` 时，说明遮值清单读不全，日志因此没有收。
+
+升级时一起改的几处：`cluster.py` 的 `NODE_IMAGE`（与执行器预装的 kind 配套，摘要取该版本 kind 的发布说明）；工作流里的 `ubuntu-26.04` 与 `terraform_version`。
+
+## 在自己的机器上照着跑
+
+要一台专门腾出来的 Linux：x86-64，至少 4 核、16 GB 内存，空闲磁盘建议 30 GB 以上；装好 Docker 28 以上（打包镜像要用 `docker image save --platform`）与 Compose、kind、kubectl、helm、Terraform、Ruby、JDK 21、Python 3；当前用户能用 Docker 和免密 `sudo`。macOS 不行：脚本要用 `ip` 命令取主网卡地址，Docker Desktop 的网络也不一样。
+
+宿主机上这些端口要空着：5432、6379、6443、7091、7100、8080、8200、8443、8848、9848、9876、10911。
+
+```bash
+export FLEET_E2E_ROOT=/var/tmp/fleet-e2e      # 任何 Git 仓库之外的一个新目录
+sudo sysctl fs.inotify.max_user_watches=524288 fs.inotify.max_user_instances=512
+
+./scripts/bootstrap.sh --branch <分支名>       # 已经下载过就不会切换分支
+chmod +x utils/gradlew
+python3 scripts/e2e/images.py jars
+python3 scripts/e2e/images.py build
+```
+
+`prepare_runner.py` 不要跑：它会删预装的工具，只认 GitHub 托管的执行器，在别处会直接拒绝。接下来两条路选一条：
+
+```bash
+# 集群
+python3 scripts/e2e/cluster.py create
+python3 scripts/e2e/environment.py --kubernetes
+python3 scripts/e2e/cluster.py preflight
+python3 scripts/e2e/cluster.py load-images
+python3 scripts/e2e/deploy.py kind
+python3 scripts/e2e/smoke.py kind
+python3 scripts/e2e/negative.py
+```
+
+```bash
+# 服务器
+python3 scripts/e2e/environment.py
+python3 scripts/e2e/deploy.py server
+python3 scripts/e2e/smoke.py server
+```
+
+失败后可以用 `collect.py kind` 或 `collect.py server` 收集遮过值的现场，写在 `$FLEET_E2E_ROOT/diagnostics`。
+
+清理：
+
+```bash
+kind delete cluster --name fleet-e2e
+docker compose --project-name fleet-services down
+python3 "$FLEET_E2E_ROOT/fleet/middleware/bootstrap.py" down
+sudo rm -rf "${FLEET_E2E_ROOT:?}"             # 里面有随机生成的口令与 OpenBao 的初始化产出
+```
+
+两条路占用同一组端口和同一个工作目录，换另一条之前先清理，再从 `images.py build` 开始。
+
+连不上外网的机器要先备好：中间件镜像（`bootstrap.py images save` 与 `load`）、kind 节点镜像、服务镜像的基础镜像、Gradle 依赖，以及 Terraform 的两个 provider。
+
+## 依据
+
+- kind 的 [API 监听地址](https://kind.sigs.k8s.io/docs/user/configuration/#api-server)、[装入镜像包](https://kind.sigs.k8s.io/docs/user/quick-start/#loading-an-image-into-your-cluster)、[inotify 上限](https://kind.sigs.k8s.io/docs/user/known-issues/#pod-errors-due-to-too-many-open-files)。
+- Kubernetes 的 [Pod 安全标准](https://kubernetes.io/docs/concepts/security/pod-security-standards/)：命名空间按标签强制 `restricted`。
+- OpenBao 的 [Kubernetes 认证](https://openbao.org/docs/auth/kubernetes/)：在集群外运行时，要给出集群地址、CA 与绑了 `system:auth-delegator` 的审核令牌。
+- GitHub 的 [托管执行器规格](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 与 [预装软件清单](https://github.com/actions/runner-images)。

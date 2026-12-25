@@ -52,7 +52,8 @@ jobs:
       - name: Check independent repository status
         run: ./scripts/status.sh
       - name: Check GitHub environment configuration offline
-        # 只读、不连远端：环境隔离、配置覆盖、Nacos 账号不留默认值、资源服务器受众、路由与前端路径、Flyway 业务表。
+        # 只读、不连远端：环境隔离、配置覆盖、引导配置里 Nacos 连接的缺省值（每个 profile 只连自己的环境，账号是应用账号，
+        # 9 个服务一致）、资源服务器受众、路由与前端路径、Flyway 业务表。
         # 要读全部 12 个仓库（同级目录），所以放在组合检查里；YAML 由运行器自带的 Ruby 解析。
         run: python3 utils/ops/scripts/verify_configuration.py
       - name: Verify workspace and compile all Java sources
