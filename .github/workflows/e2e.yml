@@ -31,6 +31,10 @@ env:
   # 输入只经环境变量进 shell，不拼进命令文本。
   WORKSPACE_BRANCH: ${{ inputs.branch || github.ref_name }}
   PYTHONUNBUFFERED: "1"
+  # Maven Central 对 GitHub 的公用出口限流：冷着解析依赖时会收到 429。Gradle 把 429 当暂时性错误重试，但缺省只试 3 次、
+  # 总共等 3 秒；这里调成 8 次、退避从 2 秒起翻倍（一次请求最多等约 4 分钟）。属性名出自 Gradle 9.9.1 的
+  # ErrorHandlingModuleComponentRepository，升 Gradle 大版本时核对一次。
+  GRADLE_OPTS: "-Dorg.gradle.internal.repository.max.tentatives=8 -Dorg.gradle.internal.repository.initial.backoff=2000"
 
 jobs:
   build:
