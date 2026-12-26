@@ -9,8 +9,8 @@
 | 任务 | 做什么 | 脚本 |
 |---|---|---|
 | `build` | 按分支下载清单里的全部仓库；用根组合构建打出 9 个可部署的 jar；构建 9 个 `linux/amd64` 镜像，打成一个包交给后两个任务 | `images.py jars`、`images.py build` |
-| `kind` | 建集群；装中间件并让 OpenBao 接受这个集群的 ServiceAccount 令牌；两个方向各试连一遍（集群节点到每个中间件端口，OpenBao 回到集群 API）；装镜像；用 `helm` 装 chart，分批等就绪；冒烟；三条反向用例 | `cluster.py`、`environment.py --kubernetes`、`deploy.py kind`、`smoke.py kind`、`negative.py` |
-| `server` | 装中间件；给 9 个服务各登记一份 AppRole 身份；起服务器编排，分批等就绪；冒烟 | `environment.py`、`deploy.py server`、`smoke.py server` |
+| `kind` | 建集群；装中间件并让 OpenBao 接受这个集群的 ServiceAccount 令牌；两个方向各试连一遍（集群节点到每个中间件端口，OpenBao 回到集群 API）；装镜像；用 `helm` 装 chart，分批等就绪；冒烟；三条反向用例；灰度 | `cluster.py`、`environment.py --kubernetes`、`deploy.py kind`、`smoke.py kind`、`negative.py`、`canary.py kind` |
+| `server` | 装中间件；给 9 个服务各登记一份 AppRole 身份；起服务器编排，分批等就绪；冒烟；灰度 | `environment.py`、`deploy.py server`、`smoke.py server`、`canary.py server` |
 
 `kind` 与 `server` 各自起一套中间件，互不依赖。两者用的 `utils` 固定在 `build` 任务取到的那个提交，镜像和编排不会错位。
 
@@ -25,12 +25,13 @@
 
 ## 证明了什么
 
-1. 只拷 `utils/ops/compose/middleware/` 这个目录，就能在一台全新的 Linux 上装起核心中间件；再用 utils 检出里的脚本建好一个叫 `github-ci` 的环境（数据库、消息主题与账号、Keycloak 域、OpenBao 的 PKI 与角色、Nacos 的两个分组），发布后逐份比对一致。环境名与 profile（`test`）不同名：`test` 的引导配置缺省连 `github-test`，这里由部署清单给的同名变量改连 `github-ci`。
+1. 只拷 `utils/ops/compose/middleware/` 这个目录，就能在一台全新的 Linux 上装起核心中间件；再用 utils 检出里的脚本建好一个叫 `github-ci` 的环境（数据库、消息主题与账号、Keycloak 域、OpenBao 的 PKI 与角色、Nacos 的两个分组），发布后逐份比对一致。各服务的引导配置只有一份 `application-prod.yml`，缺省连的是开发用的那套中间件；这里由部署清单给的同名变量改连 `github-ci`，一个字都不用改镜像。
 2. 9 个服务的同一批镜像在两种部署形态下都能启动并就绪，差别只在注入的环境变量和挂载的文件。
 3. 集群一侧：chart 在强制 `restricted` 的命名空间里装得起来；每个服务凭自己的 ServiceAccount 令牌领到证书，由集群外的 OpenBao 回调集群审核。
 4. 服务器一侧：每个服务凭登记好的 AppRole 领到证书。
 5. 带令牌的请求能走完整条路：Keycloak 签发令牌，网关校验并转发，user 返回这个用户的资源；message 收到请求后再经 RPC 向 user 取用户上下文，返回未读数。策略文件里 HTTP 与 RPC 都是 `strict`，这条路上服务之间全是双向 TLS。
 6. 三条反向用例，见下文。
+7. 灰度：同一个环境里给 user 与 message 各加一个灰度实例，名单里的人走灰度、别人走正常，消息不丢不重，见下文。
 
 中间件“同一条命令再跑一遍没有任何变更”由 utils 的 `middleware-rehearsal.yml` 证明，不在这里重复。
 
@@ -56,8 +57,9 @@
 ### 没有覆盖的场景
 
 - 全局事务：没有一个请求开过，服务有没有连上 Seata 也没有单独核对。
-- 消息：测试用户直接写进数据库，不经过 user 的建号流程，也就没有发过“账号已创建”那条消息。
-- 每个服务一个副本、集群一个节点：滚动升级、多副本、节点故障、容量都没有验证。
+- 消息只有“账号已创建”这一条，由灰度那一步经网关建账号触发；事务消息、延迟消息、死信都没有验证。
+- 正常实例一个服务一个副本、集群一个节点：滚动升级、多副本、节点故障、容量都没有验证。
+- 灰度实例只有 user 与 message，用的是和正常实例同一个镜像：证明的是分流，不是两个版本能不能共用一个库。
 - 证书续期：证书寿命 24 小时，冒烟只有几十分钟，等不到。
 - 只有 `linux/amd64`：`arm64` 镜像由 utils 的 `service-image.yml` 在 `main` 上构建，没有在这里启动过。
 - 网关主端口是明文，前面的 HTTPS 入口由部署方负责，不在范围内。
@@ -78,7 +80,7 @@
 | 步骤 | 做法 | 依据 |
 |---|---|---|
 | 管理令牌 | 中间件编排建的引导客户端 `fleet-bootstrap`，在 `master` 域走客户端凭据 | `utils/ops/compose/middleware/` 的参数文件 |
-| 临时客户端 | 机密客户端，只开密码模式，缺省作用域只给 `basic` 与 `github-api` | `utils/ops/keycloak/terraform/scopes.tf`：受众与 `user_id` 声明都由 `github-api` 给。Keycloak 25 起 `sub` 声明由 `basic` 给 |
+| 临时客户端 | 机密客户端，只开密码模式，缺省作用域只给 `basic`、`profile` 与 `github-api` | `utils/ops/keycloak/terraform/scopes.tf`：受众与 `user_id` 声明都由 `github-api` 给。Keycloak 25 起 `sub` 声明由 `basic` 给。登录名 `preferred_username` 由 `profile` 给，网关按它认灰度名单 |
 | Keycloak 用户 | 带属性 `user_id`，资料给全，口令不是临时的 | `utils/ops/keycloak/terraform/user_profile.tf`：`user_id` 只许管理员写。资料不全或口令是临时的，密码模式会被拒 |
 | 业务用户 | 往 user 的库里写三行：用户、与租户 `100` 的关系、角色 `r_admin_100` | user 的 `V1__baseline.sql`：租户 `100`、这个角色和它的权限 `user:auth:resources` 是基线自带的，但基线不建任何人员账号；V6 起用户按 `idp_subject` 对应 Keycloak 主体 |
 
@@ -93,6 +95,24 @@
 | 带有效用户令牌、不带客户端证书，直连 message 的业务接口 | 403 | 同一条连接方式打存活探针，回 200；同一个接口经网关刚刚成功过 |
 | 用 message 的 ServiceAccount 令牌登录 OpenBao 的 `user` 角色；登录成 `message` 之后再去签 `user` 的证书 | 登录被拒；签发回 403 | 登录 `message` 角色成功；用同一份无效的证书请求签 `message` 的证书，回 400，说明已经过了授权 |
 | 照抄 report 的 Pod，只把 Nacos 命名空间换成不存在的 | 非 0 退出，日志点到取不到的必需配置 | 正在运行的 report：同一份模板、同一个账号，命名空间写对就已经就绪 |
+
+## 灰度
+
+`canary.py` 在两种部署上跑同一套步骤。规则与做法见 utils 的 `docs/ai-coding/CANARY_SPEC.md`，这里只证明它说的都成立。
+
+两个人：乙就是冒烟建的那个用户，甲另建一个（种子写在 `canary-seed.json`），只有甲在名单里。走的是哪种实例全靠行为判断，不看日志：把一个实例停掉，谁的请求跟着失败，谁走的就是它。前五步里乙一次都不许失败，也不重试。
+
+| 步 | 做什么 | 应该看到 |
+|---|---|---|
+| 一 | 规则里登记 user、message 和甲，灰度实例都还没起 | 甲调两个服务都回 503，不落到正常实例。名单里写的是大写，顺带证明登录名不分大小写 |
+| 二 | 起两个灰度实例 | 甲恢复；乙自己带一个灰度凭据头也照样走正常实例 |
+| 三 | 停掉 message 的灰度实例，甲、乙各建一个账号，再把它起来 | 乙触发的欢迎信照常出现，甲触发的一直没有；它起来后甲的出现，两边都恰好一封 |
+| 四 | 规则里只留 user，停 message 的灰度实例；再停 user 的 | 甲经正常的 message 去查 user（没有缓存的 RPC 接口）先成功后失败，说明标记过了正常实例还在 |
+| 五 | user 的灰度实例停着，清空名单 | 甲立刻恢复，没有任何服务重启 |
+| 六 | 比例调到 100 | 乙也走灰度：灰度实例停着，所以回 503 |
+| 七 | 规则全部清空，收回灰度实例 | 两个人都正常；9 个正常实例从头到尾没有重启过 |
+
+改规则走的是装环境时同样的路：`bootstrap.py env-file` 改环境参数文件，`render_nacos.py` 渲染，`sync_nacos.py` 核对远端之后发布。
 
 ## 没通过时看哪里
 
@@ -129,6 +149,7 @@ python3 scripts/e2e/cluster.py load-images
 python3 scripts/e2e/deploy.py kind
 python3 scripts/e2e/smoke.py kind
 python3 scripts/e2e/negative.py
+python3 scripts/e2e/canary.py kind
 ```
 
 ```bash
@@ -136,6 +157,7 @@ python3 scripts/e2e/negative.py
 python3 scripts/e2e/environment.py
 python3 scripts/e2e/deploy.py server
 python3 scripts/e2e/smoke.py server
+python3 scripts/e2e/canary.py server
 ```
 
 失败后可以用 `collect.py kind` 或 `collect.py server` 收集遮过值的现场，写在 `$FLEET_E2E_ROOT/diagnostics`。
@@ -144,7 +166,7 @@ python3 scripts/e2e/smoke.py server
 
 ```bash
 kind delete cluster --name fleet-e2e
-docker compose --project-name fleet-services down
+docker compose --project-name fleet-services --profile canary down
 python3 "$FLEET_E2E_ROOT/fleet/middleware/bootstrap.py" down
 sudo rm -rf "${FLEET_E2E_ROOT:?}"             # 里面有随机生成的口令与 OpenBao 的初始化产出
 ```

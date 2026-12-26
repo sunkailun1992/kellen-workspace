@@ -1,46 +1,36 @@
-# Gateway 与 Dubbo 灰度配置与验收
+# 灰度：本机怎么起、怎么看
 
-默认关闭。各环境独立密钥，启动参数和 Nacos 只引用密钥管理器注入的 `TRAFFIC_CANARY_SIGNING_KEY`。个人 github-dev 本机灰度是例外：密钥放在私有 `dev.env` 的 `GITHUB_PERSONAL_CANARY_SIGNING_KEY`，发布时渲染写入 Nacos `local-canary.yaml`，缺失则渲染失败、不发布空密钥（见 `utils/ops/README.md`）。稳定实例继续用原服务名与无标签 RPC。灰度 HTTP 实例注册到同一 namespace，服务名使用 `<稳定服务名>-canary-<标签>`。灰度 RPC 实例保留同一业务接口，按发布组使用静态标签。
+规则、选路、消息、开关顺序都写在 utils 的 `docs/ai-coding/CANARY_SPEC.md`，这里只留本机要用的部分。流水线上从零起一套验证灰度的做法见 [端到端冒烟](e2e.md#灰度)。
 
-## 入口和下游
+## 一个环境，两种实例
 
-先在受信任的入口完成身份认证、灰度名单判断和外部同名头清洗。仅由该入口调用 `CanaryGrant.issue(service, tag, expiresAt, signingKey)` 签发不超过 60 秒的路由凭据，再设置 `X-Traffic-Canary-Grant`。凭据的 `service` 是 Gateway 原路由的服务名。它在有效期内可重用，因此入口与下游之间应使用受保护的传输，且灰度端口限内部调用。业务登录、权限及租户校验按原契约继续执行。
+每个服务只有一份引导配置 `application-prod.yml`。`APP_ENV` 不给就是 `prod`，起来的是正常实例；给 `prod,canary` 就是灰度实例，注册名、泳道、Dubbo 标签与消费组都由同一份文件的灰度段改好，不用另写参数。网关没有灰度实例，它负责选人。
 
-Gateway 例子放在个人环境归属的治理配置中，沿用原 `lb://message` 和 RewritePath。
+谁走灰度由 Nacos `DEFAULT_GROUP/canary.yaml` 决定，发布后立刻生效：`services` 写有灰度实例的服务，`users` 写登录名，`percent` 写其余登录用户的比例。
 
-```yaml
-traffic:
-  governance:
-    canary:
-      enabled: true
-      signing-key: ${TRAFFIC_CANARY_SIGNING_KEY:}
-      routes:
-        message:
-          blue: message-canary-blue
+## 本机起一个灰度实例
+
+IDEA 里跑着的是正常实例。灰度实例从命令行另起，与正常实例同一份代码、同一个身份，换一个 HTTP 端口就行；Dubbo 端口缺省自动选，不会撞：
+
+```bash
+cd utils
+SERVER_PORT=17400 python3 ops/scripts/start_service.py message --canary --env-file <私有的环境参数文件>
 ```
 
-Message 灰度进程配置 `spring.cloud.nacos.discovery.service=message-canary-blue`。其 `traffic.governance.canary` 下设置 `enabled: true`、`service: message`、`http-tag: blue`、`require-grant: true`、`signing-key: ${TRAFFIC_CANARY_SIGNING_KEY:}`。这些值只给灰度部署实例，稳定实例使用默认配置。敏感接口应限制灰度端口网络可达范围。
+开、关、换标签的先后次序照 CANARY_SPEC 做，次序反了会有请求落空：
 
-调用方通过 `@DubboReference(parameters = {"traffic.canary.enabled", "true"})` 显式启用参与灰度的引用。保持 registry-backed，禁止配置 Dubbo mock、injvm 或业务回落。User 灰度进程配置 `dubbo.provider.tag=blue`，启用同一密钥并要求凭据。为指定 RPC 接口配置允许签发时的入口服务名。提供方校验需要 `com:utils` 1.6.7 及以上：更早版本的 `DubboContextPropagationFilter` 拿不到 Spring 绑定的配置，会拒绝全部灰度凭据，`require-grant` 也不生效。
+1. 开：先起灰度实例，再把服务加进 `services`，最后加名单或比例。
+2. 关：先清空名单和比例，等灰度消费组没有积压，再从 `services` 去掉，最后停灰度实例。
 
-```yaml
-traffic:
-  governance:
-    canary:
-      enabled: true
-      require-grant: true
-      signing-key: ${TRAFFIC_CANARY_SIGNING_KEY:}
-      rpc-sources:
-        "[com.kellen.rpc.user.UserRpcService]":
-          - message
-```
+规则改在私有的环境参数文件里（`GITHUB_CANARY_SERVICES`、`GITHUB_CANARY_USERS`、`GITHUB_CANARY_PERCENT`），再照 utils 的 `ops/nacos/README.md` 渲染、发布。登录名只写在那里和 Nacos，不进仓库。
 
-个人 Java fleet 以 Message 的既有受权限控制的 User RPC 测试入口为接入点。对应配置换成 `message` 和 `[com.kellen.rpc.user.UserRpcService]`。个人 Report 仍可走 HTTP 灰度服务发现，原项目没有 Report → User RPC 调用。
+## 怎么看
 
-## 验收与回滚
+| 现象 | 说明 |
+|---|---|
+| 名单里的人回 503，别人正常 | 规则里登记了这个服务，灰度实例却没有起来；先起实例或先清名单 |
+| 直连灰度实例回 403 | 正常：灰度实例只收带有效凭据的请求，凭据由网关和各服务签 |
+| 灰度实例启动失败并点名某一项规则 | `canary.yaml` 有一项写错；正常实例遇到同样的错误照常启动，按没有灰度处理，日志里有 ERROR |
+| 改了规则没有反应 | 有一项写错时整组都不换，仍用原来的一组，服务日志里有 ERROR 点名是哪一项；换上了会有一行“灰度规则换上新的一组” |
 
-- 普通请求命中原服务，裸路由头不会改变目标。伪造、重复、过期或范围错误的凭据应返回 403。原业务认证头保留。
-- 合法凭据命中映射的 Nacos 服务名，匹配 Dubbo 静态标签。HTTP 无实例返回 503。Dubbo 无匹配 provider 或发生动态规则冲突时不会向稳定端发送 RPC。
-- 入口、Dubbo 调用方和提供方每一跳都按当前时间校验凭据是否过期，整个请求连同下游 RPC 必须在凭据有效期内发出；超过有效期的长请求（如多轮 Agent 调用）会在中途被拒。
-- 先停止签发灰度凭据并等待存量结束，再摘除灰度服务注册。确认普通调用走原目标之后，关闭灰度映射。启动灰度前检查全部 HTTP 路由、Dubbo 订阅、后台任务、数据库迁移、消息消费和数据兼容性。
-- 个人链路关联在 Jaeger 原生搜索用 `traffic.route.mode=canary` 和 `traffic.route.decision=unavailable`。Grafana Explore 选个人 Elasticsearch 数据源，用 `event:"traffic.route.decision" AND traffic_route_mode:"canary"`。精确对照失败路径用 `trace_id:"<TRACE_ID>"`。日志字段为有限枚举，凭据、身份、URL 和地址不入事件。
+链路在 Jaeger 里按 `traffic.route.mode=canary` 搜，没有可用实例的加 `traffic.route.decision=unavailable`；日志在 Grafana Explore 选 Elasticsearch 数据源，用 `event:"traffic.route.decision" AND traffic_route_mode:"canary"`。字段都是有限枚举，凭据、身份、地址不会出现在事件里。

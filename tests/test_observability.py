@@ -54,9 +54,9 @@ class ObservedLauncherTest(unittest.TestCase):
             (repo / "build.gradle").write_text("version = '1.1.6'\n")
             if local_yaml:
                 subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
-                bootstrap = repo / "config/application-dev.yml"
+                bootstrap = repo / "config/application-prod.yml"
                 bootstrap.parent.mkdir()
-                (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
+                (repo / ".git/info/exclude").write_text("/config/application-prod.yml\n")
                 bootstrap.write_text("GITHUB_NACOS_PASSWORD: SYNTHETIC_LOCAL_YAML\n")
                 bootstrap.chmod(0o600)
             state = fixture_root / "build/observability-runtime"

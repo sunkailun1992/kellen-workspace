@@ -75,9 +75,9 @@ class RuntimePreparationTests(unittest.TestCase):
     def test_local_yaml_owns_nacos_connection_without_changing_server_jar_input(self):
         repo = self.root / "gateway"
         subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
-        bootstrap = repo / "config/application-dev.yml"
+        bootstrap = repo / "config/application-prod.yml"
         bootstrap.parent.mkdir()
-        (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
+        (repo / ".git/info/exclude").write_text("/config/application-prod.yml\n")
         bootstrap.write_text("GITHUB_NACOS_SERVER_ADDR: yaml-fixture\n")
         bootstrap.chmod(0o600)
         with self.dev.open("a") as inputs:
@@ -88,7 +88,7 @@ class RuntimePreparationTests(unittest.TestCase):
         self.assertTrue(observed["local_nacos_yaml"])
         for key in runtime.LOCAL_NACOS_CONNECTION_KEYS:
             self.assertNotIn(key + "=", app)
-        self.assertIn("APP_ENV=dev", app)
+        self.assertNotIn("APP_ENV", app)  # 缺省就是 prod，不用给
         self.assertIn("GITHUB_NACOS_NAMESPACE=github-dev", app)
         self.assertIn("management.server.port=17100", app)
         self.assertIn("security.actuator.token=", app)
@@ -101,12 +101,32 @@ class RuntimePreparationTests(unittest.TestCase):
     def local_bootstrap_repo(self, name):
         repo = self.root / name
         subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
-        bootstrap = repo / "config/application-dev.yml"
+        bootstrap = repo / "config/application-prod.yml"
         bootstrap.parent.mkdir()
-        (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
+        (repo / ".git/info/exclude").write_text("/config/application-prod.yml\n")
         bootstrap.write_text("GITHUB_NACOS_SERVER_ADDR: yaml-fixture\n")
         bootstrap.chmod(0o600)
         return repo
+
+    def test_only_the_gateway_differs_from_the_server_form_in_every_local_entry(self):
+        # 仓库里的引导配置按服务器写；本机网关只听回环、不登记到 Nacos、开放接口文档，CLI 与 IDEA 两种入口都要给到。
+        gateway = runtime.prepare("gateway", "1.7.0", **self.inputs)
+        app = Path(gateway["app_config"]).read_text()
+        for line in ("server.address=127.0.0.1\n", "spring.cloud.nacos.discovery.register-enabled=false\n",
+                     "gateway.exposure.api-docs-enabled=true\n"):
+            self.assertIn(line, app)
+        self.assertEqual(Path(gateway["service_env_config"]).read_text(),
+                         'GATEWAY_EXPOSURE_API_DOCS_ENABLED="true"\nSERVER_ADDRESS="127.0.0.1"\n'
+                         'SPRING_CLOUD_NACOS_DISCOVERY_REGISTER_ENABLED="false"\n')
+        for service in runtime.SERVICES:
+            receipt = runtime.prepare(service, "1.7.0", **self.inputs)
+            for name in ("SERVER_ADDRESS", "server.address", "SPRING_CLOUD_NACOS_DISCOVERY_REGISTER_ENABLED",
+                         "gateway.exposure.api-docs-enabled"):
+                self.assertEqual(runtime.ide_controlled_env_name(name, receipt), service == "gateway", (service, name))
+            if service != "gateway":
+                self.assertEqual([line for line in Path(receipt["app_config"]).read_text().splitlines()
+                                  if line.startswith(("server.address=", "spring.cloud.nacos.", "gateway."))], [], service)
+                self.assertEqual(Path(receipt["service_env_config"]).read_text(), "")
 
     def test_local_yaml_owns_only_nacos_address_and_service_account_comes_from_dev_env(self):
         # Nacos 开鉴权后服务账号口令只有 dev.env 一个私有来源；本地引导 yml 只决定地址与分组，不再各存一份口令。
@@ -134,9 +154,12 @@ class RuntimePreparationTests(unittest.TestCase):
                          "GITHUB_NACOS_ADMIN_PASSWORD=SYNTHETIC_ADMIN_PASS\n")
         gateway = runtime.prepare("gateway", "1.1.0", **self.inputs, local_repo=self.local_bootstrap_repo("gateway"))
         native = Path(gateway["service_env_config"]).read_text()
-        self.assertEqual(native, 'GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET="SYNTHETIC_GATEWAY_SECRET"\n'
+        self.assertEqual(native, 'GATEWAY_EXPOSURE_API_DOCS_ENABLED="true"\n'
+                                 'GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET="SYNTHETIC_GATEWAY_SECRET"\n'
                                  'GITHUB_NACOS_PASSWORD="SYNTHETIC_APP_PASS"\n'
-                                 'GITHUB_NACOS_USERNAME="synthetic-app"\n')
+                                 'GITHUB_NACOS_USERNAME="synthetic-app"\n'
+                                 'SERVER_ADDRESS="127.0.0.1"\n'
+                                 'SPRING_CLOUD_NACOS_DISCOVERY_REGISTER_ENABLED="false"\n')
         self.assertEqual(Path(gateway["service_env_config"]).stat().st_mode & 0o777, 0o600)
         self.assertEqual(gateway["service_env_sha256"], hashlib.sha256(native.encode("utf-8")).hexdigest())
         self.assertNotIn("SYNTHETIC_", json.dumps(gateway))
@@ -463,55 +486,55 @@ class RuntimePreparationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runtime.check_idea_runtime("gateway", receipt, self.root)
 
-    def test_idea_local_nacos_yaml_requires_service_root_and_dev_profile(self):
+    def test_idea_active_profiles_must_be_empty_or_prod_with_or_without_a_private_yaml(self):
+        # dev、test 已并进缺省的 prod：运行配置里还写着旧名字，服务会因为没有导入 Nacos 配置而起不来，运行前就点名。
         path = self.create_idea_fixture()
-        repo = self.root / "gateway"
-        bootstrap = repo / "config/application-dev.yml"
+        _, _, after, _ = idea.candidate(self.root, self.inputs)
+        for receipt in (runtime.prepare("gateway", "1.2.3", **self.inputs),
+                        runtime.prepare("gateway", "1.2.3", **self.inputs, local_repo=self.with_private_yaml(self.root / "gateway"))):
+            for value, expected in (("", None), ("prod", None), ("dev", "IDE_PROFILE_INVALID"), ("test", "IDE_PROFILE_INVALID"),
+                                    ("prod,canary", "IDE_PROFILE_INVALID")):
+                with self.subTest(value=value, yaml=receipt["local_nacos_yaml"]), patch.dict(os.environ, {}, clear=True):
+                    self.write_idea_option(path, after, "ACTIVE_PROFILES", value)
+                    if expected is None:
+                        runtime.check_idea_runtime("gateway", receipt, self.root)
+                        continue
+                    with self.assertRaises(runtime.RuntimeValidationError) as error:
+                        runtime.check_idea_runtime("gateway", receipt, self.root)
+                    self.assertEqual(error.exception.reason_code, expected)
+                    self.assertIn("Active profiles", runtime.failure_hint(expected))
+
+    @staticmethod
+    def with_private_yaml(repo):
+        bootstrap = repo / "config/application-prod.yml"
         bootstrap.parent.mkdir()
-        (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
+        (repo / ".git/info/exclude").write_text("/config/application-prod.yml\n")
         bootstrap.write_text("GITHUB_NACOS_SERVER_ADDR: yaml-fixture\n")
         bootstrap.chmod(0o600)
-        _, _, after, _ = idea.candidate(self.root, self.inputs)
-        path.write_bytes(after)
-        receipt = runtime.prepare("gateway", "1.2.3", **self.inputs, local_repo=repo)
-        with patch.dict(os.environ, {}, clear=True):
-            runtime.check_idea_runtime("gateway", receipt, self.root)
-            for name, value, expected in (
-                    ("WORKING_DIRECTORY", "$PROJECT_DIR$", "IDE_PATH_INVALID"),
-                    ("ACTIVE_PROFILES", "test", "IDE_APPLICATION_ARGS_OVERRIDE")):
-                tree = workspace.parse_idea_xml_bytes(after)
-                config = tree.getroot().find("./component/configuration[@name='gateway']")
-                option = config.find(f"option[@name='{name}']")
-                if option is None:
-                    option = ET.SubElement(config, "option", {"name": name})
-                option.set("value", value)
-                path.write_bytes(workspace.idea_xml_bytes(tree))
-                with self.assertRaises(runtime.RuntimeValidationError) as error:
-                    runtime.check_idea_runtime("gateway", receipt, self.root)
-                self.assertEqual(error.exception.reason_code, expected)
+        return repo
+
+    @staticmethod
+    def write_idea_option(path, source, name, value):
+        tree = workspace.parse_idea_xml_bytes(source)
+        config = tree.getroot().find("./component/configuration[@name='gateway']")
+        option = config.find(f"option[@name='{name}']")
+        if option is None:
+            option = ET.SubElement(config, "option", {"name": name})
+        option.set("value", value)
+        path.write_bytes(workspace.idea_xml_bytes(tree))
 
     def test_idea_local_nacos_yaml_accepts_ide_file_uri_working_directory(self):
         """IDEA 原生 Spring Boot 配置把工作目录存成 file: URI，与其它受控引用一样规范化后比较。"""
         path = self.create_idea_fixture()
-        repo = self.root / "gateway"
-        bootstrap = repo / "config/application-dev.yml"
-        bootstrap.parent.mkdir()
-        (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
-        bootstrap.write_text("GITHUB_NACOS_SERVER_ADDR: yaml-fixture\n")
-        bootstrap.chmod(0o600)
+        repo = self.with_private_yaml(self.root / "gateway")
         _, _, after, _ = idea.candidate(self.root, self.inputs)
         receipt = runtime.prepare("gateway", "1.2.3", **self.inputs, local_repo=repo)
         with patch.dict(os.environ, {}, clear=True):
-            for value, expected in (("file://$PROJECT_DIR$/gateway", None),
+            for value, expected in (("file://$PROJECT_DIR$/gateway", None), ("$PROJECT_DIR$/gateway", None),
+                                    ("$PROJECT_DIR$", "IDE_PATH_INVALID"),
                                     ("file://$PROJECT_DIR$", "IDE_PATH_INVALID"),
                                     ("file://$PROJECT_DIR$/user", "IDE_PATH_INVALID")):
-                tree = workspace.parse_idea_xml_bytes(after)
-                config = tree.getroot().find("./component/configuration[@name='gateway']")
-                option = config.find("option[@name='WORKING_DIRECTORY']")
-                if option is None:
-                    option = ET.SubElement(config, "option", {"name": "WORKING_DIRECTORY"})
-                option.set("value", value)
-                path.write_bytes(workspace.idea_xml_bytes(tree))
+                self.write_idea_option(path, after, "WORKING_DIRECTORY", value)
                 if expected is None:
                     runtime.check_idea_runtime("gateway", receipt, self.root)
                     continue
@@ -824,8 +847,9 @@ class RuntimePreparationTests(unittest.TestCase):
                     source.chmod(0o600)
                     receipt = runtime.prepare(service, "1.2.3", **self.inputs, service_envs={service: source})
                     self.assertEqual(receipt["service_environment"]["keys"], sorted(expected))
+                    native = {**runtime.local_environment(service), **expected}
                     self.assertEqual(Path(receipt["service_env_config"]).read_text(encoding="utf-8"),
-                                     "".join(f'{key}="{expected[key]}"\n' for key in sorted(expected)))
+                                     "".join(f'{key}="{native[key]}"\n' for key in sorted(native)))
                     app = Path(receipt["app_config"]).read_text(encoding="utf-8")
                     self.assertNotIn("FLEET_SECURITY_IDENTITY", app)
                     self.assertNotIn("fleet.security.identity", app)

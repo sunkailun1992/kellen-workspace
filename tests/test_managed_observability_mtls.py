@@ -122,7 +122,7 @@ class ManagedMtlsProbeTest(unittest.TestCase):
             environment = {"GITHUB_ACTUATOR_TOKEN": "synthetic", "GITHUB_NACOS_NAMESPACE": "github-dev"}
             child = SimpleNamespace(pid=456, poll=lambda: None)
             with patch.object(managed, "ROOT", root), \
-                    patch.object(managed, "validate_dev_bootstrap"), \
+                    patch.object(managed, "validate_private_bootstrap"), \
                     patch.object(managed.subprocess, "run", return_value=SimpleNamespace(returncode=0)), \
                     patch.object(managed.subprocess, "Popen", return_value=child), \
                     patch.object(managed, "launch_preflight"), \

@@ -20,8 +20,8 @@ MESSAGE_PORT = 7400
 NAMESPACE_KEY = 'GITHUB_NACOS_NAMESPACE'
 MISSING_NAMESPACE = 'fleet-e2e-missing'
 WRONG_POD = 'wrong-namespace'
-# test 与 prod 下只有这两份配置的导入不带 optional:，命名空间写错就该倒在它们上面。
-REQUIRED_IMPORTS = ('actuator.yaml', 'fleet-security-policy.yaml')
+# application-prod.yml 里只有这几份配置的导入不带 optional:，命名空间写错就该倒在它们上面。
+REQUIRED_IMPORTS = ('actuator.yaml', 'fleet-security-policy.yaml', 'canary.yaml')
 # Spring Boot 报“必需的配置取不到”时的字样（异常类名，或启动失败分析里的那句话）。
 IMPORT_FAILURES = ('ConfigDataResourceNotFoundException', 'Config data resource')
 

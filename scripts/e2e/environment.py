@@ -43,7 +43,7 @@ def primary_address():
 def fresh_arguments(address, work, kubernetes_host=None):
     """fresh_environment.py 的参数。给了 kubernetes_host 就让 OpenBao 同时接受这个集群的 ServiceAccount 令牌。"""
     arguments = ['--env', ENVIRONMENT, '--host-type', 'linux', '--advertise-host', address,
-                 '--work-dir', str(work.fleet), '--profile', 'test']
+                 '--work-dir', str(work.fleet)]
     for name, value in {**PLACEHOLDER_INPUTS, **SWITCHES}.items():
         arguments += ['--set', f'{name}={value}']
     if kubernetes_host:

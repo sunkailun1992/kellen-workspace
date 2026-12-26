@@ -13,7 +13,7 @@ import sys
 
 from cluster import kubectl, kubectl_json
 from common import (BATCHES, ENVIRONMENT, IMAGE_REGISTRY, IMAGE_TAG, MEMORY_LIMIT_MIB, READY_TIMEOUT_SECONDS, SERVICES, UTILS,
-                    StepFailed, Workdir, environment_values, guarded, run, utils_checks, wait_until, write_private)
+                    StepFailed, Workdir, environment_values, guarded, image, run, utils_checks, wait_until, write_private)
 
 RELEASE = 'fleet'
 CHART = UTILS / 'ops/k8s/fleet'
@@ -49,12 +49,20 @@ def chart_overrides():
 
 
 def deployments_by_service(listing):
-    """按 ServiceAccount 认出每个服务的 Deployment：OpenBao 的角色绑的就是这个名字，Deployment 叫什么由 chart 定。"""
-    found = {item['spec']['template']['spec'].get('serviceAccountName'): item for item in listing['items']}
+    """按 ServiceAccount 认出每个服务的 Deployment：OpenBao 的角色绑的就是这个名字，Deployment 叫什么由 chart 定。
+
+    灰度实例与正常实例用同一个 ServiceAccount，另按自己的名字 <服务>-canary 收，不占正常实例的位置。"""
+    found, canaries = {}, {}
+    for item in listing['items']:
+        name = item['metadata']['name']
+        if name.endswith('-canary'):
+            canaries[name] = item
+        else:
+            found[item['spec']['template']['spec'].get('serviceAccountName')] = item
     missing = [service for service in SERVICES if service not in found]
     if missing:
         raise StepFailed('chart 没有装出这些服务：' + '、'.join(missing))
-    return {service: found[service] for service in SERVICES}
+    return {**{service: found[service] for service in SERVICES}, **canaries}
 
 
 def selects(deployment, pod):
@@ -89,7 +97,9 @@ def pending_deployments(work, services):
     pods = kubectl_json(work, 'get', 'pods')['items']
     waiting = []
     for service in services:
-        deployment = deployments[service]
+        deployment = deployments.get(service)
+        if deployment is None:
+            raise StepFailed(f'chart 没有装出 {service}')
         own = [pod for pod in pods if selects(deployment, pod)]
         problem = deployment_problem(deployment) or next(filter(None, map(pod_problem, own)), None)
         if problem:
@@ -99,13 +109,18 @@ def pending_deployments(work, services):
     return '、'.join(waiting)
 
 
+def install_chart(work, overrides):
+    """装上 chart，已经装过就更新；overrides 盖在 utils 裁好的值文件上面。"""
+    file = work.kube / 'overrides.json'
+    write_private(file, json.dumps(overrides))
+    run(['helm', 'upgrade', '--install', RELEASE, CHART, '--kubeconfig', work.kubeconfig, '--namespace', ENVIRONMENT,
+         '--values', work.service_env / 'k8s/values.yaml', '--values', file], label='helm 装 chart')
+
+
 def deploy_kind(work):
     # 服务端应用：不会把 Secret 的内容再抄一份进 last-applied 注解。
     kubectl(work, 'apply', '--server-side', f'--filename={work.service_env / "k8s/secrets.yaml"}', label='写入 Secret')
-    overrides = work.kube / 'overrides.json'
-    write_private(overrides, json.dumps(chart_overrides()))
-    run(['helm', 'upgrade', '--install', RELEASE, CHART, '--kubeconfig', work.kubeconfig, '--namespace', ENVIRONMENT,
-         '--values', work.service_env / 'k8s/values.yaml', '--values', overrides], label='helm 装 chart')
+    install_chart(work, chart_overrides())
     names = {service: item['metadata']['name']
              for service, item in deployments_by_service(kubectl_json(work, 'get', 'deployments')).items()}
     # 上面已经要了 0 副本；chart 如果把 0 当成“没给”退回缺省值，这里再压一次，分批才算数。
@@ -133,26 +148,30 @@ def operator_token(files):
 
 
 def memory_override(config):
-    """每个服务的内存上限覆盖。上限原来写在哪个键就覆盖哪个键：两个键同时有值而不相等，Compose 会拒绝。"""
+    """编排里每个实例的内存上限覆盖，灰度实例也算。上限原来写在哪个键就覆盖哪个键：两个键同时有值而不相等，Compose 会拒绝。"""
     missing = [service for service in SERVICES if service not in config.get('services', {})]
     if missing:
         raise StepFailed('服务器编排里没有这些服务：' + '、'.join(missing))
     limit = f'{MEMORY_LIMIT_MIB}m'
     services = {}
-    for service in SERVICES:
-        limits = ((config['services'][service].get('deploy') or {}).get('resources') or {}).get('limits') or {}
+    for service, settings in config['services'].items():
+        limits = ((settings.get('deploy') or {}).get('resources') or {}).get('limits') or {}
         services[service] = ({'deploy': {'resources': {'limits': {'memory': limit}}}} if 'memory' in limits
                              else {'mem_limit': limit})
     return {'services': services}
 
 
 def compose(work, *arguments, **options):
-    """调服务器编排。五个变量就是 utils/ops/compose/services 对外的全部参数。"""
+    """调服务器编排。五个变量加上每个灰度实例各自的镜像，就是 utils/ops/compose/services 对外的全部参数。
+
+    灰度实例要带 --profile canary 才会出现；这里只验证分流，所以用的是和正常实例同一个镜像。"""
     override = work.server / 'override.json'
     files = ['--file', SERVICES_COMPOSE, *(['--file', override] if override.exists() else [])]
     environment = {**os.environ, 'FLEET_IMAGE_REGISTRY': IMAGE_REGISTRY, 'FLEET_IMAGE_TAG': IMAGE_TAG,
                    'FLEET_SERVICE_ENV_DIR': str(work.service_env / 'compose'), 'FLEET_IDENTITY_ROOT': str(work.identity),
-                   'FLEET_EXTRA_CA_FILE': str(work.public / 'bootstrap-ca.pem')}
+                   'FLEET_EXTRA_CA_FILE': str(work.public / 'bootstrap-ca.pem'),
+                   **{f'FLEET_{service.upper().replace("-", "_")}_CANARY_IMAGE': image(service)
+                      for service in SERVICES if service != 'gateway'}}
     return run(['docker', 'compose', '--project-name', SERVICES_PROJECT, *files, *arguments], env=environment, **options)
 
 
@@ -202,7 +221,7 @@ def register_identities(work):
 
 def deploy_server(work):
     register_identities(work)
-    config = json.loads(compose(work, 'config', '--format', 'json', label='读服务器编排').stdout)
+    config = json.loads(compose(work, '--profile', 'canary', 'config', '--format', 'json', label='读服务器编排').stdout)
     write_private(work.server / 'override.json', json.dumps(memory_override(config)))
     start_in_batches(lambda batch: compose(work, 'up', '--detach', '--no-deps', *batch, label='启动 ' + '、'.join(batch)),
                      lambda batch: pending_containers(work, batch))

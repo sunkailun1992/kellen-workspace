@@ -43,9 +43,12 @@ CONTROLLED_ENV_PREFIXES = ("OTEL_", "MANAGEMENT_SERVER_", "LOGGING_", "GITHUB_")
 CONTROLLED_ENV_NAMES = {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "APP_ENV",
                         "SECURITY_ACTUATOR_TOKEN", "SPRING_APPLICATION_VERSION", "SPRING_APPLICATION_JSON",
                         "SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_PROFILES_ACTIVE"}
-# 本机托管入口只服务个人开发环境：环境名（也是 Nacos 命名空间与信任域）在这里显式固定并核对，别的环境走服务器部署或
-# Kubernetes，由那边的部署参数给。各服务的引导配置给地址、命名空间、账号、口令带缺省值（2026-12-25 起），本入口给的同名变量优先于缺省值；分组不给就是 DEFAULT_GROUP。
+# 现在只有一套环境，名字沿用最早的 github-dev（也是 Nacos 命名空间与信任域），本机托管入口在这里显式固定并核对；服务器与 Kubernetes
+# 由那边的部署参数给。各服务的引导配置给地址、命名空间、账号、口令带缺省值（2026-12-25 起），本入口给的同名变量优先于缺省值；分组不给就是 DEFAULT_GROUP。
 PERSONAL_ENVIRONMENT = "github-dev"
+# 仓库里的引导配置按服务器写。网关在本机有三处不同：主端口只听本机、不登记到 Nacos、开放接口文档。
+LOCAL_PROPERTIES = {"gateway": {"server.address": "127.0.0.1", "spring.cloud.nacos.discovery.register-enabled": "false",
+                                "gateway.exposure.api-docs-enabled": "true"}}
 IDE_IDENTITY_ENV_NAMES = frozenset({"GITHUB_ACTUATOR_TOKEN", "GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_NAMESPACE",
                                    "GITHUB_NACOS_GROUP", "GITHUB_NACOS_USERNAME", "GITHUB_NACOS_PASSWORD"})
 # 源码工作目录的私有引导 yml 只决定 Nacos 地址与分组这类非机密连接信息。第5阶段 Nacos 开鉴权后，服务账号口令
@@ -58,7 +61,7 @@ REASON_CODES = frozenset({"LAUNCH_BINDING_MISSING", "LAUNCH_BINDING_INVALID", "R
                           "IDE_VM_ARGUMENTS_INVALID", "IDE_VM_OVERRIDE", "IDE_ENV_OVERRIDE",
                           "IDE_APPLICATION_ARGS_OVERRIDE", "IDE_APPLICATION_MISSING", "IDE_CONFIGURATION_INVALID",
                           "IDE_REPOSITORY_MISMATCH", "IDE_METADATA_CHANGED", "IDE_PREFLIGHT_CONFLICT",
-                          "IDE_ENV_FILE_CONFLICT", "IDE_ENV_FILE_CHANGED"}) | service_env.REASON_CODES
+                          "IDE_ENV_FILE_CONFLICT", "IDE_ENV_FILE_CHANGED", "IDE_PROFILE_INVALID"}) | service_env.REASON_CODES
 
 
 class RuntimeValidationError(ValueError):
@@ -77,6 +80,8 @@ def failure_hint(reason):
         return "check the restricted private launch binding; values omitted"
     if reason.startswith("SERVICE_ENV_"):
         return "check the owner-only per-service JSON environment and key scope; values omitted"
+    if reason == "IDE_PROFILE_INVALID":
+        return "clear Active profiles in the IDEA run configuration; dev and test were merged into the default prod profile"
     if reason.startswith("IDE_"):
         return "check the IDEA Application references, parameters and environment; values omitted"
     return "check private runtime inputs, artifacts and output permissions; values omitted"
@@ -146,9 +151,15 @@ def controlled_environment(environment, service=None):
             if not controlled_env_name(key, service)}
 
 
+def local_environment(service):
+    """本机差别写成进程环境变量的名字：IDEA 入口不加载 application.properties，只认这个。"""
+    return {re.sub(r"[.-]", "_", name).upper(): value for name, value in LOCAL_PROPERTIES.get(service, {}).items()}
+
+
 def managed_property(name, service=None):
     normalized = re.sub(r"[^a-z0-9]", "", name.lower())
     return (service_env.controlled_service_name(name) or (service in RPC_PORTS and normalized in RPC_PORT_PROPERTY_NAMES)
+            or normalized in {re.sub(r"[^a-z0-9]", "", key) for key in LOCAL_PROPERTIES.get(service, {})}
             or (service == "gateway" and normalized == "gatewayobservabilityclientspanenabled")
             or normalized.startswith(("otel", "management", "securityactuator", "logging", "github", "appenv", "fleetobservability",
                                       "springapplicationversion", "springapplicationname", "springapplicationjson",
@@ -205,30 +216,28 @@ def private_file(path):
     return path
 
 
-def validate_dev_bootstrap(repo, required=True):
-    """只核本地引导文件的归属和 Git 边界，由 Spring 读取实际值。"""
+def validate_private_bootstrap(repo):
+    """私有引导文件可以没有：引导配置里有缺省值。有就只核归属和 Git 边界，由 Spring 读取实际值。"""
     repo = repo.resolve()
     config = repo / "config"
     if config.is_symlink():
-        raise ValueError("service private dev bootstrap directory must not be a symlink")
-    files = [config / name for name in ("application-dev.properties", "application-dev.yml", "application-dev.yaml")]
+        raise ValueError("service private bootstrap directory must not be a symlink")
+    files = [config / name for name in ("application-prod.properties", "application-prod.yml", "application-prod.yaml")]
     present = [path for path in files if path.exists() or path.is_symlink()]
     if not present:
-        if required:
-            raise ValueError("service private dev bootstrap missing")
         return []
     from workspace import git
     top = git(repo, "rev-parse", "--show-toplevel", optional=True)
     if top.returncode or Path(top.stdout.strip()).resolve() != repo:
-        raise ValueError("service private dev bootstrap must belong to the service Git root")
+        raise ValueError("service private bootstrap must belong to the service Git root")
     for path in present:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or stat.S_IMODE(info.st_mode) not in {0o400, 0o600} or info.st_nlink != 1):
-            raise ValueError("service private dev bootstrap must be an owner-only regular file")
+            raise ValueError("service private bootstrap must be an owner-only regular file")
         ignored = git(repo, "check-ignore", "--quiet", "--", str(path.relative_to(repo)), optional=True)
         if ignored.returncode:
-            raise ValueError("service private dev bootstrap must be ignored and untracked")
+            raise ValueError("service private bootstrap must be ignored and untracked")
     return present
 
 
@@ -374,10 +383,10 @@ def prepare(service, version, runtime_env, dev_env, state_dir, write=True, servi
         raise ValueError("service or version invalid")
     environment, agent, privacy = runtime_inputs(runtime_env, dev_env)
     overrides,env_metadata=service_env.select_environment(service,service_envs,service_env_file)
-    # 原生 env 文件是 IDEA 入口唯一的进程环境来源：本服务私有 JSON 的键，加上 dev.env 中只能由进程环境提供的运行时键。
-    native_contents=service_env.native_env_contents({**service_env.runtime_environment(environment,service),**overrides})
+    # 原生 env 文件是 IDEA 入口唯一的进程环境来源：本服务私有 JSON 的键、dev.env 中只能由进程环境提供的运行时键，加上本机与服务器的差别。
+    native_contents=service_env.native_env_contents({**local_environment(service),**service_env.runtime_environment(environment,service),**overrides})
     # Server Jar 没有服务源码工作目录，继续使用独立的私有 env。
-    bootstrap = validate_dev_bootstrap(local_repo, required=False) if local_repo is not None else []
+    bootstrap = validate_private_bootstrap(local_repo) if local_repo is not None else []
     local_nacos_yaml = bool(bootstrap) and all(path.suffix in {".yml", ".yaml"} for path in bootstrap)
     state = Path(state_dir).absolute()
     directory = state / "prepared" / service
@@ -390,7 +399,7 @@ def prepare(service, version, runtime_env, dev_env, state_dir, write=True, servi
     if local_nacos_yaml:
         for key in LOCAL_NACOS_CONNECTION_KEYS:
             app.pop(key, None)
-    app.update({"APP_ENV": "dev", "GITHUB_NACOS_NAMESPACE": PERSONAL_ENVIRONMENT,
+    app.update({**LOCAL_PROPERTIES.get(service, {}), "GITHUB_NACOS_NAMESPACE": PERSONAL_ENVIRONMENT,
                 "security.actuator.token": environment["GITHUB_ACTUATOR_TOKEN"],
                 "spring.application.version": version, "logging.file.name": str(logs / f"{service}.json"),
                 "logging.structured.format.file": "ecs", "logging.structured.format.console": "ecs",
@@ -500,6 +509,9 @@ def check_idea_runtime(service, receipt, root=ROOT):
         module = config.find("module")
         if module is None or module.get("name") not in {service, f"{service}.main"}:
             raise RuntimeValidationError("IDE_MODULE_MISMATCH")
+        # 只剩缺省的 prod：还写着 dev 或 test 时 Nacos 配置不会导入，服务起不来，在这里先说清楚。
+        if options.get("ACTIVE_PROFILES", "") not in {"", "prod"}:
+            raise RuntimeValidationError("IDE_PROFILE_INVALID")
         if receipt.get("local_nacos_yaml"):
             workdir = options.get("WORKING_DIRECTORY", "")
             if not workdir:
@@ -507,8 +519,6 @@ def check_idea_runtime(service, receipt, root=ROOT):
             # IDEA 原生 Spring Boot 配置把工作目录存成 file: URI；与其它受控引用同样规范化后再比较。
             if canonical_idea_path(workdir, root, file_uri=workdir[:5].lower() == "file:") != (root / service).resolve():
                 raise RuntimeValidationError("IDE_PATH_INVALID")
-            if options.get("ACTIVE_PROFILES", "") not in {"", "dev"}:
-                raise RuntimeValidationError("IDE_APPLICATION_ARGS_OVERRIDE")
         arguments = idea_vm_arguments(options.get("VM_PARAMETERS", ""))
         references = set()
         for argument in arguments:

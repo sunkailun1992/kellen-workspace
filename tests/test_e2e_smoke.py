@@ -148,7 +148,7 @@ class SeedTests(unittest.TestCase):
     def test_the_temporary_client_can_only_use_the_password_grant(self):
         document = smoke.client_document(smoke.new_seed())
         self.assertEqual([key for key, value in document.items() if value is True], ['enabled', 'directAccessGrantsEnabled'])
-        self.assertEqual((document['defaultClientScopes'], document['optionalClientScopes']), (['basic', 'github-api'], []))
+        self.assertEqual((document['defaultClientScopes'], document['optionalClientScopes']), (['basic', 'profile', 'github-api'], []))
 
     def test_the_user_has_nothing_left_to_complete_at_the_first_login(self):
         seed = smoke.new_seed()
@@ -179,6 +179,7 @@ class PlantTests(PeerTests):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.work = Workdir(temporary.name)
+        self.seed_file = self.work.seed
         self.claims, self.client_status, self.commands = {}, 201, []
         self.parameters = {'MW_DOCKER': 'sudo -n docker', 'MW_PROJECT': 'rehearsal',
                            'MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET': 'bootstrap-value'}
@@ -190,14 +191,15 @@ class PlantTests(PeerTests):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def seed(self):
-        return json.loads(self.work.seed.read_text(encoding='utf-8'))
+    def seed(self, file=None):
+        return json.loads((file or self.seed_file).read_text(encoding='utf-8'))
 
     def answer(self, seen):
         # 种子还没落盘时这里读不到、不回话：先写下来再使用，后面任何一步出错，日志都遮得干净。
         seed = self.seed()
         objects = self.keycloak.base + '/admin/realms/github-ci/'
-        claims = {'aud': ['github-api', 'github-ai'], 'sub': seed.get('subject'), 'user_id': seed['userId'], **self.claims}
+        claims = {'aud': ['github-api', 'github-ai'], 'sub': seed.get('subject'), 'user_id': seed['userId'],
+                  'preferred_username': seed['username'], **self.claims}
         return {
             '/realms/master/protocol/openid-connect/token': answered(200, {'access_token': 'admin-token'}),
             '/admin/realms/github-ci/clients': answered(self.client_status, Location=objects + 'clients/client-1'),
@@ -234,10 +236,21 @@ class PlantTests(PeerTests):
     def test_a_user_token_is_handed_out_only_when_its_claims_are_right(self):
         smoke.plant(self.work)
         self.assertEqual(net.claims(smoke.user_token(self.work))['sub'], 'keycloak-user-1')
-        for wrong, names in (({'aud': 'account'}, 'aud'), ({'user_id': None}, 'user_id'), ({'aud': [], 'sub': 'x'}, 'aud、sub')):
+        for wrong, names in (({'aud': 'account'}, 'aud'), ({'user_id': None}, 'user_id'), ({'aud': [], 'sub': 'x'}, 'aud、sub'),
+                             ({'preferred_username': None}, 'preferred_username')):
             self.claims = wrong
             with self.subTest(names=names), self.assertRaisesRegex(StepFailed, f'声明不对：{names}$'):
                 smoke.user_token(self.work)
+
+    def test_a_second_user_lives_beside_the_first(self):
+        """灰度那一步要另一个人；先前那个人的种子不能被盖掉。"""
+        smoke.plant(self.work)
+        first = self.seed()
+        self.seed_file = self.work.canary_seed
+        smoke.plant(self.work, self.work.canary_seed)
+        self.assertEqual(self.seed(self.work.seed), first)
+        self.assertNotEqual(self.seed()['username'], first['username'])
+        self.assertEqual(net.claims(smoke.user_token(self.work, self.work.canary_seed))['user_id'], self.seed()['userId'])
 
     def test_an_audience_given_as_a_single_string_is_accepted(self):
         smoke.plant(self.work)

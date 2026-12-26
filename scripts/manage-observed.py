@@ -18,7 +18,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from observability_runtime import (PERSONAL_ENVIRONMENT, SAFE_FIELDS, checkout_version, configure_binding, load_binding,
-                                   prepare, secure_directory, validate_dev_bootstrap)
+                                   prepare, secure_directory, validate_private_bootstrap)
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICES = {
@@ -176,11 +176,11 @@ def service_start(args, environment, state):
     if service not in SERVICES:
         raise ValueError("not a declared service")
     repo = ROOT / service
-    validate_dev_bootstrap(repo)
+    validate_private_bootstrap(repo)
     token = environment.get("GITHUB_ACTUATOR_TOKEN")
     if not token or environment.get("GITHUB_NACOS_NAMESPACE") != PERSONAL_ENVIRONMENT:
         raise ValueError("personal namespace or actuator token invalid")
-    environment.update(APP_ENV="dev", GITHUB_NACOS_NAMESPACE=PERSONAL_ENVIRONMENT, SECURITY_ACTUATOR_TOKEN=token,
+    environment.update(GITHUB_NACOS_NAMESPACE=PERSONAL_ENVIRONMENT, SECURITY_ACTUATOR_TOKEN=token,
                        LOGGING_FILE_NAME=str(state / "logs" / f"{service}.json"),
                        LOGGING_STRUCTURED_FORMAT_FILE="ecs", LOGGING_STRUCTURED_FORMAT_CONSOLE="ecs",
                        LOGGING_STRUCTURED_JSON_INCLUDE=SAFE_FIELDS,

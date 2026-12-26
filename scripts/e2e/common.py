@@ -59,12 +59,13 @@ class Workdir:
         self.server = self.root / 'server'
         self.identity = self.server / 'identity'
         self.seed = self.root / 'seed.json'
+        self.canary_seed = self.root / 'canary-seed.json'
         self.diagnostics = self.root / 'diagnostics'
 
     @property
     def private_files(self):
         """不在两份参数文件里的私有材料，遮值时一起算进去。"""
-        return self.seed, self.reviewer_token, self.identity
+        return self.seed, self.canary_seed, self.reviewer_token, self.identity
 
     @classmethod
     def current(cls):

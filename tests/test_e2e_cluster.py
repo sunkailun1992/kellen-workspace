@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts' / 'e2e'))
 import cluster
 import collect
+import common
 import deploy
 import negative
 from common import BATCHES, SERVICES, StepFailed, image, wait_until
@@ -26,7 +27,7 @@ def deployment(service, ready=0, conditions=(), name=None):
                      'template': {'metadata': {'labels': {'app': service}}, 'spec': {
                          'serviceAccountName': service,
                          'containers': [{'name': service, 'env': [
-                             {'name': 'APP_ENV', 'value': 'test'},
+                             {'name': 'APP_ENV', 'value': 'prod'},
                              {'name': 'GITHUB_NACOS_NAMESPACE', 'value': 'github-ci'},
                              {'name': 'GITHUB_NACOS_PASSWORD', 'valueFrom': {'secretKeyRef': {'name': 'fleet-nacos'}}}],
                              'startupProbe': {}, 'livenessProbe': {}, 'readinessProbe': {}}]}}},
@@ -137,6 +138,16 @@ class ChartTests(unittest.TestCase):
         with self.assertRaisesRegex(StepFailed, SERVICES[-1]):
             deploy.deployments_by_service(listing)
 
+    def test_a_canary_keeps_out_of_the_way_of_the_service_it_belongs_to(self):
+        """两个 Deployment 用同一个 ServiceAccount，不能互相盖掉。"""
+        listing = {'items': [deployment(service) for service in SERVICES] + [deployment('user', name='user-canary')]}
+        found = deploy.deployments_by_service(listing)
+        self.assertEqual([found[name]['metadata']['name'] for name in ('user', 'user-canary')], ['user', 'user-canary'])
+
+    def test_a_canary_that_was_not_installed_is_named(self):
+        with self.assertRaisesRegex(StepFailed, 'chart 没有装出 user-canary'):
+            self.pending([deployment(service, ready=1) for service in SERVICES], [], ('user-canary',))
+
     def test_a_pod_that_is_only_slow_is_not_a_problem(self):
         for status in ({}, {'state': {'waiting': {'reason': 'ContainerCreating'}}}, {'state': {'running': {}}, 'lastState': {}}):
             with self.subTest(status=status):
@@ -194,14 +205,23 @@ class ServerTests(unittest.TestCase):
             deploy.operator_token({'operator/recovery-key': 'k\n'})
 
     def test_the_memory_limit_is_overridden_in_the_key_the_file_already_uses(self):
-        config = {'services': {service: {'mem_limit': '1073741824'} for service in SERVICES}}
+        config = {'services': {service: {'mem_limit': '1073741824'} for service in (*SERVICES, 'user-canary')}}
         config['services']['rag'] = {'deploy': {'resources': {'limits': {'memory': '1073741824'}}}}
         services = deploy.memory_override(config)['services']
-        self.assertEqual(services['user'], {'mem_limit': '768m'})
+        self.assertEqual((services['user'], services['user-canary']), ({'mem_limit': '768m'}, {'mem_limit': '768m'}))
         self.assertEqual(services['rag'], {'deploy': {'resources': {'limits': {'memory': '768m'}}}})
         del config['services']['rag']
         with self.assertRaisesRegex(StepFailed, 'rag'):
             deploy.memory_override(config)
+
+    def test_every_canary_gets_its_own_image_setting_and_only_the_gateway_has_none(self):
+        """utils 的编排按服务各有一个灰度镜像变量，没给时用一个取不到的占位镜像。"""
+        given = {}
+        with mock.patch.object(deploy, 'run', lambda command, env, **options: given.update(env)):
+            deploy.compose(common.Workdir('/work'), 'ps')
+        self.assertEqual({name: value for name, value in given.items() if name.endswith('_CANARY_IMAGE')},
+                         {f'FLEET_{service.upper().replace("-", "_")}_CANARY_IMAGE': image(service)
+                          for service in SERVICES if service != 'gateway'})
 
     def test_what_counts_as_a_container_that_will_not_start(self):
         fine = {'oomKilled': False, 'restarts': 0, 'status': 'running', 'health': 'starting', 'exitCode': 0}
@@ -222,7 +242,7 @@ class NegativeCaseTests(unittest.TestCase):
         self.assertEqual(original, untouched)
         container = manifest['spec']['containers'][0]
         self.assertEqual(container['env'], [
-            {'name': 'APP_ENV', 'value': 'test'}, {'name': 'GITHUB_NACOS_NAMESPACE', 'value': 'fleet-e2e-missing'},
+            {'name': 'APP_ENV', 'value': 'prod'}, {'name': 'GITHUB_NACOS_NAMESPACE', 'value': 'fleet-e2e-missing'},
             {'name': 'GITHUB_NACOS_PASSWORD', 'valueFrom': {'secretKeyRef': {'name': 'fleet-nacos'}}}])
         self.assertEqual(set(container), {'name', 'env'})
         self.assertEqual((manifest['spec']['serviceAccountName'], manifest['spec']['restartPolicy']), ('report', 'Never'))

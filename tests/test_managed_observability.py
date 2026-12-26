@@ -23,7 +23,7 @@ class ManagedObservabilityTest(unittest.TestCase):
     @staticmethod
     def write_bootstrap(repo, extension):
         subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
-        relative = f"config/application-dev.{extension}"
+        relative = f"config/application-prod.{extension}"
         path = repo / relative
         path.parent.mkdir(exist_ok=True)
         (repo / ".git/info/exclude").write_text("/" + relative + "\n")
@@ -39,7 +39,15 @@ class ManagedObservabilityTest(unittest.TestCase):
                 self.write_bootstrap(repo, extension)
                 link = root / "workspace-service"
                 link.symlink_to(repo, target_is_directory=True)
-                managed.validate_dev_bootstrap(link)
+                self.assertEqual([path.name for path in managed.validate_private_bootstrap(link)], [f"application-prod.{extension}"])
+
+    def test_private_bootstrap_is_optional_and_old_profile_files_are_not_read(self):
+        # 引导配置自带缺省值，没有私有文件也能起；并成一份以后 Spring 不再加载 application-dev.*，这里也不认。
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            self.assertEqual(managed.validate_private_bootstrap(repo), [])
+            self.write_bootstrap(repo, "yml").rename(repo / "config/application-dev.yml")
+            self.assertEqual(managed.validate_private_bootstrap(repo), [])
 
     def test_private_bootstrap_rejects_visible_or_tracked_yaml(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -47,30 +55,30 @@ class ManagedObservabilityTest(unittest.TestCase):
             bootstrap = self.write_bootstrap(repo, "yml")
             (repo / ".git/info/exclude").write_text("")
             with self.assertRaisesRegex(ValueError, "ignored and untracked"):
-                managed.validate_dev_bootstrap(repo)
+                managed.validate_private_bootstrap(repo)
             subprocess.run(["git", "-C", str(repo), "add", str(bootstrap)], check=True)
-            (repo / ".git/info/exclude").write_text("/config/application-dev.yml\n")
+            (repo / ".git/info/exclude").write_text("/config/application-prod.yml\n")
             with self.assertRaisesRegex(ValueError, "ignored and untracked"):
-                managed.validate_dev_bootstrap(repo)
+                managed.validate_private_bootstrap(repo)
 
     def test_private_bootstrap_rejects_insecure_yaml_alongside_valid_properties(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)
             properties = self.write_bootstrap(repo, "properties")
             yaml = properties.with_suffix(".yml")
-            (repo / ".git/info/exclude").write_text("/config/application-dev.*\n")
+            (repo / ".git/info/exclude").write_text("/config/application-prod.*\n")
             yaml.write_text("# synthetic bootstrap\n")
             yaml.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "owner-only regular file"):
-                managed.validate_dev_bootstrap(repo)
+                managed.validate_private_bootstrap(repo)
             yaml.unlink()
             yaml.symlink_to(properties)
             with self.assertRaisesRegex(ValueError, "owner-only regular file"):
-                managed.validate_dev_bootstrap(repo)
+                managed.validate_private_bootstrap(repo)
             yaml.unlink()
             os.link(properties, yaml)
             with self.assertRaisesRegex(ValueError, "owner-only regular file"):
-                managed.validate_dev_bootstrap(repo)
+                managed.validate_private_bootstrap(repo)
 
     def test_collector_uses_owner_only_persistent_offsets_and_ignores_env_override(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -185,7 +193,7 @@ class ManagedObservabilityTest(unittest.TestCase):
             environment = {"GITHUB_ACTUATOR_TOKEN": "synthetic", "FLEET_MANAGEMENT_BIND_ADDRESS": "10.0.0.9"}
             environment["GITHUB_NACOS_NAMESPACE"] = "github-dev"
             with patch.object(managed, "ROOT", root), \
-                    patch.object(managed, "validate_dev_bootstrap"), \
+                    patch.object(managed, "validate_private_bootstrap"), \
                     patch.object(managed, "listener", side_effect=lambda port: [999] if port == 17310 else [101]), \
                     patch.object(managed, "stop_owned") as stop, \
                     patch.object(managed, "http_status") as http, \
@@ -212,7 +220,7 @@ class ManagedObservabilityTest(unittest.TestCase):
             def http_success(url, token=None):
                 return 200 if url.endswith("/health") or token == "synthetic" else 401
             with patch.object(managed, "ROOT", root), \
-                    patch.object(managed, "validate_dev_bootstrap"), \
+                    patch.object(managed, "validate_private_bootstrap"), \
                     patch.object(managed.subprocess, "run", return_value=SimpleNamespace(returncode=0)), \
                     patch.object(managed.subprocess, "Popen", return_value=child), \
                     patch.object(managed, "launch_preflight"), \

@@ -86,7 +86,7 @@ jobs:
     needs: build
     runs-on: ubuntu-26.04
     # 比各步的上限加起来大：整个任务超时算取消，后面收集日志的两步就不会跑了。server 任务同理。
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -151,6 +151,10 @@ jobs:
         timeout-minutes: 15
         run: python3 scripts/e2e/negative.py
 
+      - name: Canary instances
+        timeout-minutes: 30
+        run: python3 scripts/e2e/canary.py kind
+
       - name: Collect redacted diagnostics
         if: failure()
         run: python3 scripts/e2e/collect.py kind
@@ -167,7 +171,7 @@ jobs:
     name: Compose on a single server
     needs: build
     runs-on: ubuntu-26.04
-    timeout-minutes: 105
+    timeout-minutes: 135
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -217,6 +221,10 @@ jobs:
       - name: Smoke test
         timeout-minutes: 10
         run: python3 scripts/e2e/smoke.py server
+
+      - name: Canary instances
+        timeout-minutes: 30
+        run: python3 scripts/e2e/canary.py server
 
       - name: Collect redacted diagnostics
         if: failure()

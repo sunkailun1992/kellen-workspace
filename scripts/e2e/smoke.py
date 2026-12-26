@@ -102,11 +102,11 @@ def client_document(seed):
     """临时的机密客户端，只开密码模式。
 
     仓库里的 Terraform 不给任何客户端开密码模式，所以不借用它们。显式给出 defaultClientScopes 就不会再带上缺省的那几个，
-    basic 必须写进去：Keycloak 25 起 sub 声明由它给。"""
+    basic 必须写进去：Keycloak 25 起 sub 声明由它给。profile 给登录名，网关按它认灰度名单，正式的网关客户端也带着。"""
     return {'clientId': seed['clientId'], 'secret': seed['clientSecret'], 'protocol': 'openid-connect', 'enabled': True,
             'publicClient': False, 'directAccessGrantsEnabled': True, 'standardFlowEnabled': False,
             'implicitFlowEnabled': False, 'serviceAccountsEnabled': False, 'fullScopeAllowed': False,
-            'defaultClientScopes': ['basic', AUDIENCE], 'optionalClientScopes': []}
+            'defaultClientScopes': ['basic', 'profile', AUDIENCE], 'optionalClientScopes': []}
 
 
 def user_document(seed):
@@ -151,37 +151,44 @@ def create_in_keycloak(base, tls, token, kind, document):
     return reply.headers.get('location', '').rstrip('/').rpartition('/')[2]
 
 
-def plant(work):
-    """建临时客户端、Keycloak 用户和 user 库里对应的业务用户。"""
+def psql(work, parameters, service, sql, *options, label):
+    """在中间件的 postgres 容器里，对一个服务的库执行 SQL。"""
+    # 项目名写明：编排文件里没写 name 时，Compose 会拿目录名当项目名，就找不到已经起来的容器。
+    return run([*shlex.split(parameters.get('MW_DOCKER') or 'docker'), 'compose', '--project-name', middleware_project(parameters),
+                'exec', '-T', 'postgres', 'psql', '-v', 'ON_ERROR_STOP=1', *options, '-U', 'postgres',
+                '-d', f'{ENVIRONMENT}_{service}'.replace('-', '_')],
+               cwd=work.middleware, input=sql, label=label)
+
+
+def plant(work, seed_file=None):
+    """建临时客户端、Keycloak 用户和 user 库里对应的业务用户；种子记在 seed_file，不给就是冒烟用的那一份。"""
+    seed_file = seed_file or work.seed
     seed = new_seed()
-    write_private(work.seed, json.dumps(seed))
+    write_private(seed_file, json.dumps(seed))
     parameters = middleware_parameters(work)
     base, tls = keycloak(work)
     admin = token_from(base, tls, 'master', {'grant_type': 'client_credentials', 'client_id': 'fleet-bootstrap',
                                              'client_secret': parameters['MW_KEYCLOAK_BOOTSTRAP_CLIENT_SECRET']}, '引导客户端')
     create_in_keycloak(base, tls, admin, 'clients', client_document(seed))
     seed['subject'] = create_in_keycloak(base, tls, admin, 'users', user_document(seed))
-    write_private(work.seed, json.dumps(seed))
-    # 项目名写明：编排文件里没写 name 时，Compose 会拿目录名当项目名，就找不到已经起来的容器。
-    run([*shlex.split(parameters.get('MW_DOCKER') or 'docker'), 'compose', '--project-name', middleware_project(parameters),
-         'exec', '-T', 'postgres', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres',
-         '-d', ENVIRONMENT.replace('-', '_') + '_user'],
-        cwd=work.middleware, input=seed_sql(seed), label='写入测试用户')
+    write_private(seed_file, json.dumps(seed))
+    psql(work, parameters, 'user', seed_sql(seed), label='写入测试用户')
 
 
 def check_claims(found, seed):
     audiences = found.get('aud')
     audiences = audiences if isinstance(audiences, list) else [audiences]
     right = {'aud': AUDIENCE in audiences, 'sub': found.get('sub') == seed['subject'],
-             'user_id': found.get('user_id') == seed['userId']}
+             'user_id': found.get('user_id') == seed['userId'],
+             'preferred_username': found.get('preferred_username') == seed['username']}
     wrong = [name for name, matches in right.items() if not matches]
     if wrong:
         raise StepFailed('测试用户的令牌里这些声明不对：' + '、'.join(wrong))
 
 
-def user_token(work):
+def user_token(work, seed_file=None):
     """用种子用户换一张新令牌，先核对声明再拿去用：声明不对时，后面的 401 会让人找错地方。"""
-    seed = json.loads(work.seed.read_text(encoding='utf-8'))
+    seed = json.loads((seed_file or work.seed).read_text(encoding='utf-8'))
     base, tls = keycloak(work)
     token = token_from(base, tls, ENVIRONMENT, {
         'grant_type': 'password', 'client_id': seed['clientId'], 'client_secret': seed['clientSecret'],

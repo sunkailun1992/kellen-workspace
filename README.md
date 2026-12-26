@@ -14,7 +14,7 @@
 
 IDE原生开发与服务器Jar入口共用 `scripts/observability_runtime.py` 的完整 preflight：固定官方 OTel Java agent `2.33.1` 的 SHA-256/版本，以及本地构建隐私扩展 `0.1.2` 的 SHA-256/兼容版本；任一缺失、摘要或版本不符均在服务 JVM 启动前拒绝。仅给选定服务挂 agent，不使用全局 `JAVA_TOOL_OPTIONS`，不影响编译器和测试 JVM。
 
-观测是可选项。原生运行配置可以一个观测 VM 参数都不挂（agent、隐私扩展、`otel.javaagent.configuration-file`、`spring.config.additional-location` 四项全无），此时服务只用 Nacos 与服务仓库的 `config/application-dev.yml`，Before launch 的 preflight 照常刷新 `service.env`；四项只挂一部分视为配错，以 `IDE_REFERENCE_MISSING` 拒绝。不挂时受管 `application.properties` 不加载，各项按服务自身缺省：Dubbo 端口沿用 `dubbo.yaml` 的 `-1`，日志为 Spring Boot 默认控制台格式，`fleet.observability.enabled` 缺省关闭，独立管理端口不启用，未配置 `security.actuator.token` 时受保护的 Actuator 端点返回 401。
+观测是可选项。原生运行配置可以一个观测 VM 参数都不挂（agent、隐私扩展、`otel.javaagent.configuration-file`、`spring.config.additional-location` 四项全无），此时服务只用 Nacos、仓库里的 `application-prod.yml` 与每次启动前由 preflight 刷新的 `service.env`；四项只挂一部分视为配错，以 `IDE_REFERENCE_MISSING` 拒绝。Active profiles 留空或写 `prod`：引导配置只有一份，写 `dev`、`test` 会以 `IDE_PROFILE_INVALID` 拒绝。不挂时受管 `application.properties` 不加载，各项按服务自身缺省：Dubbo 端口沿用 `dubbo.yaml` 的 `-1`，日志为 Spring Boot 默认控制台格式，`fleet.observability.enabled` 缺省关闭，独立管理端口不启用，未配置 `security.actuator.token` 时受保护的 Actuator 端点返回 401。
 
 先按 `utils/ops/observability/agent-extension/README.md` 准备两个 Git 外制品。私有 runtime env 提供 `OTEL_JAVAAGENT_PATH`、`OTEL_JAVAAGENT_SHA256`、`FLEET_PRIVACY_EXTENSION_PATH`、`FLEET_PRIVACY_EXTENSION_SHA256`、`OTEL_EXPORTER_OTLP_ENDPOINT` 和需要的 `OTEL_EXPORTER_OTLP_HEADERS`；私有 dev env 提供既有 `GITHUB_*` 配置及 `GITHUB_ACTUATOR_TOKEN`。两文件必须由当前用户持有、0600、非 symlink，内容按简单 env 格式解析，不执行 shell。
 
@@ -83,7 +83,7 @@ Jar 的 `Start-Class` 必须匹配声明服务，`Implementation-Version` 必须
 
 下述工具供已授权运维验收与进程接管使用；日常开发仍直接点 IDEA 原生 Run/Debug。`scripts/manage-observed.py`用于现有进程的受控替换，不要求先发布远端 Git/Maven。它会先配置私有绑定、完成全部 prepare 和 dry-run，再核对个人 checkout classpath、服务主类、业务/管理端口归属，只对明确选中的旧 PID 发 TERM；超时不强杀。任一 preflight 失败保留旧 JVM。新进程必须通过 health、正确令牌 metrics、无/错令牌拒绝，才记为 verified。
 
-服务仓库根目录的 `config/application-dev.yml`（或 `.yaml`）可保存本机 Nacos 引导值，也兼容既有 `config/application-dev.properties`。托管启动要求已存在的这些文件均由当前用户持有、权限为 `0600` 或 `0400`、已被该服务 Git 仓库忽略且未跟踪。写入 YAML 前先在本机 Git 排除规则中加入对应路径，迁移后将旧 properties 备份到 Spring 搜索路径之外。两种格式同目录共存时，Spring 对同名属性优先使用 properties。仅保留 YAML 时，IDEA 与本地 `bootRun` 的观测准备由 YAML 提供 Nacos 地址、group、账号和密码，并保留受管的 `dev` profile、命名空间（也就是环境名，本入口固定为 `github-dev`，私有 dev.env 里要写明 `GITHUB_NACOS_NAMESPACE=github-dev`）和观测参数。服务器 Jar 仍从其独立私有 env 获得 Nacos 设置。
+Nacos 的地址、命名空间、账号与口令在各服务仓库的 `application-prod.yml` 里都有缺省值，拉下代码就能启动，不需要本机再放一份。要在某台机器上临时改连别处，可以在服务仓库根目录放一个被 Git 忽略的 `config/application-prod.yml`（或 `.yaml`、`.properties`）盖过去；托管启动要求已存在的这些文件由当前用户持有、权限为 `0600` 或 `0400`、已被该服务的 Git 仓库忽略且未跟踪，同目录共存时 Spring 对同名属性优先用 properties。命名空间就是环境名，本入口固定为 `github-dev`，私有 dev.env 里要写明 `GITHUB_NACOS_NAMESPACE=github-dev`。服务器 Jar 仍从其独立私有 env 获得 Nacos 设置。
 
 ```bash
 python3 scripts/manage-observed.py collector-start --runtime-env /secure/observability.env
@@ -249,7 +249,7 @@ bash -n scripts/bootstrap.sh scripts/update.sh scripts/status.sh scripts/idea.sh
 WORKSPACE_GRADLE_TESTS=1 python3 -m unittest discover -s tests -p test_composite.py -v
 ```
 
-GitHub Actions在`main`、`test`、`preprod`推送及面向`main`的PR上运行，也支持手动触发，并每天按各仓库最新`main`定时跑一次（UTC 20:00，新加坡时间04:00；各业务仓库推送不会触发本工作流）。CI分别运行脚本测试，以及Gradle临时fixture、真实公开清单下载、离线配置检查（`utils/ops/scripts/verify_configuration.py`：环境隔离、配置覆盖、引导配置里Nacos连接的缺省值（每个profile只连自己的环境，账号是应用账号，9个服务一致）、受众、路由与前端路径、Flyway业务表，只读不连远端）、JDK 21下的`verifyWorkspace`和`compileAllJava`。
+GitHub Actions在`main`、`test`、`preprod`推送及面向`main`的PR上运行，也支持手动触发，并每天按各仓库最新`main`定时跑一次（UTC 20:00，新加坡时间04:00；各业务仓库推送不会触发本工作流）。CI分别运行脚本测试，以及Gradle临时fixture、真实公开清单下载、离线配置检查（`utils/ops/scripts/verify_configuration.py`：环境隔离、配置覆盖、每个服务只有一份引导配置，里面Nacos连接的缺省值9个服务一致、账号是应用账号，灰度段与规则对得上、受众、路由与前端路径、Flyway业务表，只读不连远端）、JDK 21下的`verifyWorkspace`和`compileAllJava`。
 
 根`compileAllJava`默认只编译Java源码，不运行子仓业务测试、不启动服务、不发布远端制品。编译通过不能代表子仓业务测试通过。IDEA实际导入、业务测试、部署和运行态验收需要分别确认，并以对应仓库本轮实际检查结果为准。
 

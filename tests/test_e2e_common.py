@@ -134,7 +134,7 @@ class RedactionTests(TemporaryTests):
     def test_details_are_redacted_with_the_seed_the_reviewer_token_and_the_identities(self):
         self.checks.write_text(FAKE_CHECKS, encoding='utf-8')
         self.assertEqual(self.failure_output(), '没有通过：helm 装 chart 失败（退出码 1）\n'
-                                                'value [names:seed.json,reviewer.jwt,identity] in output\n')
+                                                'value [names:seed.json,canary-seed.json,reviewer.jwt,identity] in output\n')
 
     def test_details_are_withheld_when_utils_is_not_there(self):
         output = self.failure_output()
@@ -164,8 +164,8 @@ class EnvironmentTests(unittest.TestCase):
         given = {arguments[index + 1] for index, name in enumerate(arguments) if name == '--set'}
         self.assertEqual(given, {f'{name}={value}' for name, value in
                                  {**environment.PLACEHOLDER_INPUTS, 'GITHUB_FLEET_HTTP_ANONYMOUS_PROBES': 'true'}.items()})
-        self.assertEqual(arguments[:10], ['--env', 'github-ci', '--host-type', 'linux', '--advertise-host', '198.51.100.7',
-                                          '--work-dir', str(common.Workdir('/work').fleet), '--profile', 'test'])
+        self.assertEqual(arguments[:9], ['--env', 'github-ci', '--host-type', 'linux', '--advertise-host', '198.51.100.7',
+                                         '--work-dir', str(common.Workdir('/work').fleet), '--set'])
 
     def test_the_kubernetes_options_come_together_or_not_at_all(self):
         self.assertNotIn('--kubernetes-auth', self.arguments())
