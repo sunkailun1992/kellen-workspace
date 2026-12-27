@@ -4,10 +4,12 @@ import copy
 import functools
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -290,6 +292,17 @@ class CollectTests(unittest.TestCase):
         for name, arguments in {**collect.CLUSTER_COMMANDS, **collect.log_commands('pod/user-1')}.items():
             with self.subTest(name=name):
                 self.assertFalse(re.search(r'\bsecrets?\b', ' '.join(map(str, arguments))))
+
+    def test_the_route_records_of_message_are_kept_on_both_sides(self):
+        """灰度那一步没通过时要看它，而它只在容器的文件里，跟着执行器一起没了。"""
+        self.assertEqual(collect.CLUSTER_COMMANDS['logs/message-routes.log'],
+                         ('github-ci', 'exec', 'deployment/message', '--', 'tail', '-n', '2000', deploy.ROUTE_LOG))
+        checks = mock.Mock(**{'collect.return_value': [], 'collect_containers.return_value': []})
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, FLEET_E2E_ROOT=root), \
+                mock.patch.object(sys, 'argv', ['collect.py', 'server']), mock.patch.object(collect, 'utils_checks', lambda: checks), \
+                mock.patch.object(collect, 'redactor', lambda work: None), contextlib.redirect_stdout(io.StringIO()):
+            collect.main()
+        self.assertEqual(checks.collect_containers.call_args.kwargs, {'file_logs': {'message': deploy.ROUTE_LOG}})
 
 
 if __name__ == '__main__':

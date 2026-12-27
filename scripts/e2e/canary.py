@@ -5,10 +5,11 @@
 走的是哪种实例靠行为判断：把一个实例停掉，谁的请求跟着失败，谁走的就是它。第四步例外，还要看 message 自己的选路记录：
 它去 user 有两跳，先经内部 HTTP 换事务令牌，再发 Dubbo，光看成败分不清标记丢在哪一跳。
 
-  一  名单里有甲、灰度实例还没起来：甲的请求回 503，不悄悄落到正常实例；乙照常，自己带一个灰度凭据头也照常
+  一  名单里有甲、灰度实例还没起来：甲的请求一直回 503，不悄悄落到正常实例；乙照常，自己带一个灰度凭据头也照常
   二  灰度实例起来：甲恢复，乙照常
   三  停掉 message 的灰度实例：甲触发的消息留着等它，它回来后处理；乙触发的消息照常由正常实例处理；每人都只有一封
-  四  规则里只留 user：甲的请求经过正常的 message 再去 user 时，灰度标记不丢，Dubbo 那一跳选的也是灰度实例
+  四  规则里只留 user：甲的请求经过正常的 message 再去 user 时，灰度标记不丢，Dubbo 那一跳选的也是灰度实例；甲触发的消息
+      改由正常的 message 处理；再停掉 user 的灰度实例，甲一直失败，实例列表过期以后也不落回
   五  user 的灰度实例停着，清空名单：甲立刻恢复
   六  比例调到 100：乙也走灰度，灰度实例不在，所以回 503
   七  规则全部清空：两个人都正常
@@ -42,6 +43,13 @@ SETTLE_SECONDS = 90
 # 正常实例收到不归它的消息会马上跳过；多看这么久，确认真的没有人处理。
 QUIET_SECONDS = 10
 TOKEN_SECONDS = 60
+# 第一次失败之后再看几次，隔这么久看一次。
+LOOK_SECONDS = 2
+BRIEFLY = 6
+# 停掉的实例还会留在调用方的实例列表里，Spring Cloud LoadBalancer 缺省缓存 35 秒。看过这个时间，才看得到一个实例都没有时会怎样。
+PAST_THE_INSTANCE_LIST = 45
+# utils 的 CanaryAutoConfiguration 启动时与换上新规则时各写一句；写错的一组不会换上，报的是另一句。
+RULES_IN_USE = re.compile(r'灰度规则(?:换上新的一组)?：总开关.*?灰度服务 \[([^\]]*)\]')
 
 pause = time.sleep
 
@@ -52,26 +60,62 @@ def succeeded(reply):
     return reply.status == 200 and reply.json().get('success') is True
 
 
+def text(reply):
+    return reply.body.decode('utf-8', errors='replace')
+
+
 def until(condition, label):
     """反复核对到 condition 返回空为止；它返回的是还差什么。"""
     wait_until(condition, label, SETTLE_SECONDS, interval=2)
 
 
+def repeated(person, path, accepted, wanted, label):
+    """反复发同一个请求，直到回应符合要求；一直不符合就带上最近一次的回应正文，只有状态码看不出是谁、为什么。"""
+    last = None
+
+    def missing():
+        nonlocal last
+        last = person.send(path)
+        return None if accepted(last) else f'{wanted}（最近一次是 HTTP {last.status}）'
+
+    try:
+        until(missing, label)
+    except StepFailed as error:
+        raise StepFailed(str(error), error.detail or (text(last) if last else '')) from None
+
+
+def keeps_failing(person, path, label, seconds):
+    """失败过一次就改去正常实例，也是落回：再看一阵，一次都不许成功。"""
+    for _ in range(seconds // LOOK_SECONDS):
+        pause(LOOK_SECONDS)
+        reply = person.send(path)
+        if succeeded(reply):
+            raise StepFailed(f'{label}：失败过一次之后又成功了', text(reply))
+
+
 def recovers(person, path, label):
-    until(lambda: None if succeeded(reply := person.send(path)) else f'一次成功（最近一次是 HTTP {reply.status}）', label)
+    repeated(person, path, succeeded, '一次成功', label)
 
 
 def is_unavailable(person, path, label):
-    until(lambda: None if (reply := person.send(path)).status == 503 else f'HTTP 503（最近一次是 {reply.status}）', label)
+    repeated(person, path, lambda reply: reply.status == 503, 'HTTP 503', label)
+    keeps_failing(person, path, label, BRIEFLY)
 
 
 def stays_down(person, path, label):
-    """等到第一次失败，再看它是不是一直失败：失败过一次就改去正常实例，也是落回。"""
-    until(lambda: '一次失败' if succeeded(person.send(path)) else None, label)
-    for _ in range(3):
-        pause(2)
-        if succeeded(person.send(path)):
-            raise StepFailed(f'{label}：失败过一次之后又成功了')
+    repeated(person, path, lambda reply: not succeeded(reply), '一次失败', label)
+    keeps_failing(person, path, label, PAST_THE_INSTANCE_LIST)
+
+
+def known_canaries(log):
+    """控制台日志里最后换上的那组规则登记了哪些服务；还没有读过规则时返回空。"""
+    found = RULES_IN_USE.findall(log)
+    return set(filter(None, found[-1].split(', '))) if found else None
+
+
+def adopted(fleet, services, label):
+    """等正常的 message 也换上这组规则。各服务各收各的推送，它拿着旧规则就会把消息的归属判错。"""
+    until(lambda: None if fleet.canaries_known_to_message() == set(services) else '正常的 message 换上新规则', label)
 
 
 def dubbo_lanes(log):
@@ -86,7 +130,7 @@ def unaffected(person, path, label, **options):
     """只发一次，不成功就算没通过：重试会把“偶尔走错”盖过去。"""
     reply = person.send(path, **options)
     if not succeeded(reply):
-        raise StepFailed(f'{label}：不在名单里的人不该受影响，实际 HTTP {reply.status}', reply.body.decode('utf-8', errors='replace'))
+        raise StepFailed(f'{label}：不在名单里的人不该受影响，实际 HTTP {reply.status}', text(reply))
     return reply.json().get('data')
 
 
@@ -117,7 +161,7 @@ def play(fleet, listed, other):
         is_unavailable(listed, path, f'{label}：名单里的人调 {service}')
         unaffected(other, path, label)
         unaffected(other, path, label + '，自己带灰度凭据头', headers={GRANT_HEADER: 'forged'})
-    print('一通过：灰度实例没起来，名单里的人调 user 与 message 都回 503；别人不受影响，自己带凭据头也进不了灰度')
+    print('一通过：灰度实例没起来，名单里的人调 user 与 message 一直回 503；别人不受影响，自己带凭据头也进不了灰度')
 
     label = '灰度实例起来之后'
     fleet.start('user', 'message')
@@ -127,6 +171,7 @@ def play(fleet, listed, other):
     print('二通过：灰度实例起来后名单里的人恢复，别人照常')
 
     label = '消息'
+    adopted(fleet, ('message', 'user'), label)
     fleet.stop('message')
     is_unavailable(listed, CALLS['message'], f'{label}：message 的灰度实例停掉之后')
     held, usual = created(listed, label), created(other, label)
@@ -145,15 +190,22 @@ def play(fleet, listed, other):
     label = '标记'
     path = SECOND_HOP.format(other.user_id)
     fleet.rules(('user',), names)   # 先从规则里去掉，再停实例
+    adopted(fleet, ('user',), label)
     fleet.stop('message')
-    before = fleet.dubbo_lanes().count('canary')
+    seen = len(fleet.dubbo_lanes())
     recovers(listed, path, f'{label}：message 不再有灰度实例，名单里的人应经正常的 message 去灰度的 user')
-    until(lambda: None if fleet.dubbo_lanes().count('canary') > before else '一条选了灰度实例的记录',
-          f'{label}：正常的 message 发 Dubbo 时把标记弄丢了')
+    # 这段时间只有甲在发请求。认证那次 Dubbo 调用也会记一条，所以要看新增的全部，不能有一条灰度就算过。
+    lanes = fleet.dubbo_lanes()[seen:]
+    if set(lanes) != {'canary'}:
+        raise StepFailed(f'{label}：正常的 message 发 Dubbo 时把标记弄丢了，应当都选灰度实例，实际 {"、".join(lanes) or "没有记录"}')
+    handed_over = created(listed, label)
+    until(lambda: None if fleet.letters(handed_over) else '名单里的人触发的欢迎信',
+          f'{label}：message 没有灰度实例了，带灰度标记的消息应由正常实例处理')
     fleet.stop('user')
     stays_down(listed, path, f'{label}：停掉 user 的灰度实例后应一直失败')
     unaffected(other, path, label)
-    print('四通过：灰度标记经过正常的 message 之后还在，去 user 的 Dubbo 调用选的也是灰度实例')
+    print('四通过：灰度标记经过正常的 message 之后还在，去 user 的 Dubbo 调用选的都是灰度实例；message 没有灰度实例以后，'
+          '带灰度标记的消息由正常实例处理；user 的灰度实例停掉后不落回')
 
     label = '清空名单'
     fleet.rules(('user',))
@@ -182,8 +234,7 @@ def created(person, label):
                                            'password': 'E2e-' + secrets.token_urlsafe(24)})
     user_id = reply.json().get('data')
     if not succeeded(reply) or not user_id:
-        raise StepFailed(f'{label}：建不了账号，HTTP {reply.status}，code={reply.json().get("code")}',
-                         reply.body.decode('utf-8', errors='replace'))
+        raise StepFailed(f'{label}：建不了账号，HTTP {reply.status}，code={reply.json().get("code")}', text(reply))
     return str(user_id)
 
 
@@ -287,6 +338,9 @@ class Server(Fleet):
     def dubbo_lanes(self):
         return dubbo_lanes(compose(self.work, 'exec', '-T', 'message', 'cat', ROUTE_LOG, label='读 message 的选路记录').stdout)
 
+    def canaries_known_to_message(self):
+        return known_canaries(compose(self.work, 'logs', '--no-log-prefix', 'message', label='读 message 的日志').stdout)
+
 
 class Cluster(Fleet):
     """kind 集群：灰度实例由 chart 加出来，停和起只改它的副本数。"""
@@ -333,6 +387,9 @@ class Cluster(Fleet):
 
     def dubbo_lanes(self):
         return dubbo_lanes(kubectl(self.work, 'exec', 'deployment/message', '--', 'cat', ROUTE_LOG).stdout)
+
+    def canaries_known_to_message(self):
+        return known_canaries(kubectl(self.work, 'logs', 'deployment/message').stdout)
 
 
 def main():

@@ -8,7 +8,7 @@ import argparse
 from cluster import kubectl
 from common import (ENVIRONMENT, StepFailed, Workdir, guarded, middleware_parameters, middleware_project, redactor,
                     utils_checks)
-from deploy import SERVICES_PROJECT
+from deploy import ROUTE_LOG, SERVICES_PROJECT
 
 TAIL = 2000
 # 文件名：命名空间（空表示整个集群）与 kubectl 参数。
@@ -17,6 +17,8 @@ CLUSTER_COMMANDS = {
     'events.txt': (None, 'get', 'events', '--all-namespaces', '--sort-by=.metadata.creationTimestamp'),
     'nodes.txt': (None, 'describe', 'nodes'),
     'describe.txt': (ENVIRONMENT, 'describe', 'deployments,replicasets,pods,services'),
+    # 只写在容器文件里的那份选路日志，灰度没通过时要看它。
+    'logs/message-routes.log': (ENVIRONMENT, 'exec', 'deployment/message', '--', 'tail', '-n', str(TAIL), ROUTE_LOG),
 }
 
 
@@ -57,7 +59,7 @@ def main():
                              middleware_project(parameters), TAIL, extra=work.private_files)
     services = work.diagnostics / 'services'
     if target == 'server':
-        written += checks.collect_containers(services, masked, docker, SERVICES_PROJECT, TAIL)
+        written += checks.collect_containers(services, masked, docker, SERVICES_PROJECT, TAIL, file_logs={'message': ROUTE_LOG})
     else:
         written += collect_cluster(work, services, masked.clean, checks.write_collected)
     print(f'已收集 {len(written)} 个文件，私有值都已遮掉')

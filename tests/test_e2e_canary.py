@@ -26,18 +26,28 @@ def answered(status, document=None):
 class Fleet:
     """整套服务的小模型：规则、灰度实例在不在、标记传不传、消息归谁。flaws 里点到的那几处故意做错。"""
 
-    def __init__(self, *flaws):
-        self.flaws, self.events = set(flaws), []
+    # 规则发布后网关马上换上，正常的 message 慢几秒：真实环境里各收各的推送，先后没有保证。
+    PUSH_SECONDS = 5
+    # 停掉的实例在调用方的实例列表里还会留这么久。
+    LISTED_SECONDS = 35
+
+    def __init__(self, *flaws, clock=lambda: 0):
+        self.flaws, self.events, self.clock = set(flaws), [], clock
         self.running, self.services, self.users, self.percent = set(), (), (), 0
+        self.superseded, self.published_at, self.stopped_at = (), 0, {}
         self.accounts, self.received, self.waiting = {}, Counter(), []
-        self.normal, self.lanes, self.failed_once = dict.fromkeys(SERVICES, '第一个'), [], False
+        self.normal, self.lanes, self.failures = dict.fromkeys(SERVICES, '第一个'), [], Counter()
 
     # ---------- 与真实部署相同的几个动作 ----------
 
     def rules(self, services=(), users=(), percent=0):
         self.events.append(('规则', tuple(services), len(users), percent))
         if 'rules-need-a-restart' not in self.flaws or not self.services:
+            self.superseded, self.published_at = self.canaries_known_to_message(), self.clock()
             self.services, self.users, self.percent = tuple(services), tuple(users), percent
+
+    def canaries_known_to_message(self):
+        return set(self.services if self.clock() - self.published_at >= self.PUSH_SECONDS else self.superseded)
 
     def start(self, *services):
         self.events.append(('起', *services))
@@ -51,6 +61,7 @@ class Fleet:
     def stop(self, service):
         self.events.append(('停', service))
         self.running.discard(service)
+        self.stopped_at[service] = self.clock()
 
     def remove(self):
         self.events.append(('收回',))
@@ -80,10 +91,16 @@ class Fleet:
             return 'stable'
         if service in self.running:
             return 'canary'
-        if 'falls-back-after-one-failure' in self.flaws and ('停', 'user') in self.events:
-            self.failed_once, again = True, self.failed_once
-            return 'stable' if again else None
-        return 'stable' if 'falls-back' in self.flaws else None
+        return 'stable' if self.falls_back(service) else None
+
+    def falls_back(self, service):
+        """灰度实例不在时悄悄换成正常实例，三种换法：每次都换；失败过一次就换；实例列表过期以后才换。"""
+        self.failures[service] += 1
+        stopped_at = self.stopped_at.get(service)
+        return ('falls-back' in self.flaws
+                or 'falls-back-after-one-failure' in self.flaws and self.failures[service] > 1
+                or 'falls-back-once-the-instance-list-expires' in self.flaws and stopped_at is not None
+                and self.clock() - stopped_at > self.LISTED_SECONDS)
 
     def send(self, name, path, payload=None, headers=None):
         marked = self.chosen(name)
@@ -96,21 +113,25 @@ class Fleet:
         if path.endswith('/auth/manage/users'):
             return self.create(marked, payload)
         if '/rpc-test/users/' in path:
-            # 去 user 有两跳：先经内部 HTTP 换事务令牌，再发 Dubbo。
+            # 去 user 有三跳：认证时经 Dubbo 查一次业务上下文，经内部 HTTP 换事务令牌，再发业务那次 Dubbo。
             if lane == 'stable' and 'mark-is-lost' in self.flaws:
                 marked = False
-            if self.lane('user', marked) is None:
+            looked_up = self.lane('user', marked)
+            if looked_up is None:
                 return answered(200, {'success': False, 'code': 500})
             if lane == 'stable':
-                self.lanes.append(self.lane('user', marked and 'dubbo-loses-the-mark' not in self.flaws))
+                self.lanes += [looked_up, self.lane('user', marked and 'dubbo-loses-the-mark' not in self.flaws)]
             return answered(200, {'success': True, 'data': {'id': path.split('/users/')[1].split('?')[0]}})
         return answered(200, {'success': True, 'data': '0'})
 
     def create(self, marked, payload):
+        """正常的 message 按它自己手里的规则判断这条消息归谁，不看网关换到了哪一组。"""
         user_id = f'id{len(self.accounts) + 1}'
         self.accounts[user_id] = payload
-        if not marked or 'message' not in self.services or 'stable-takes-everything' in self.flaws:
+        if not marked or 'stable-takes-everything' in self.flaws:
             self.received[user_id] += 1
+        elif 'message' not in self.canaries_known_to_message():
+            self.received[user_id] += 'skipped-with-no-canary-left' not in self.flaws
         elif 'message' in self.running:
             self.received[user_id] += 1
         elif 'dropped-while-down' not in self.flaws:
@@ -128,7 +149,7 @@ class Person:
 
 class ScenarioTests(unittest.TestCase):
     def play(self, *flaws):
-        self.now, self.fleet = 0, Fleet(*flaws)
+        self.now, self.fleet = 0, Fleet(*flaws, clock=lambda: self.now)
 
         def sleep(seconds):
             self.now += seconds
@@ -142,7 +163,9 @@ class ScenarioTests(unittest.TestCase):
         output = self.play()
         self.assertEqual(output.count('通过：'), 7)
         self.assertEqual(self.fleet.events[-2:], [('规则', (), 0, 0), ('收回',)])
-        self.assertEqual((self.fleet.running, len(self.fleet.accounts)), (set(), 2))
+        self.assertEqual(self.fleet.running, set())
+        # 三个账号各一封：灰度实例在的时候两封，它从规则里去掉以后再一封。
+        self.assertEqual(list(self.fleet.received.values()), [1, 1, 1])
 
     def test_the_documented_order_is_followed_when_an_instance_goes_away_for_good(self):
         """先从规则里去掉，再停实例：反过来就会有请求落空。"""
@@ -154,7 +177,9 @@ class ScenarioTests(unittest.TestCase):
         for flaw, step in (('falls-back', '灰度实例没起来'), ('names-are-case-sensitive', '灰度实例没起来'),
                            ('client-header-is-kept', '灰度实例没起来'), ('stable-takes-everything', '消息'),
                            ('dropped-while-down', '消息'), ('delivers-twice', '消息'), ('mark-is-lost', '标记'),
-                           ('dubbo-loses-the-mark', '标记.*Dubbo'), ('falls-back-after-one-failure', '标记.*又成功了'),
+                           ('dubbo-loses-the-mark', '标记.*Dubbo'), ('skipped-with-no-canary-left', '标记.*欢迎信'),
+                           ('falls-back-after-one-failure', '灰度实例没起来.*又成功了'),
+                           ('falls-back-once-the-instance-list-expires', '标记.*又成功了'),
                            ('rules-need-a-restart', '标记|清空名单'), ('percent-is-ignored', '比例'),
                            ('a-normal-instance-goes-down', '灰度跑完之后.*rag'), ('replaces-a-normal-instance', '跑灰度期间.*rag')):
             with self.subTest(flaw=flaw), self.assertRaisesRegex(StepFailed, f'^({step})'):
@@ -193,6 +218,34 @@ class OutcomeTests(unittest.TestCase):
             ('dubbo_consumer', 'canary', 'unavailable'), ('dubbo_consumer', 'canary', 'selected')))
         self.assertEqual(canary.dubbo_lanes(log + '{"event": "traffic.rou'), ['stable', 'canary'])
         self.assertEqual(canary.dubbo_lanes(''), [])
+
+    def test_the_rules_in_use_are_the_last_ones_that_were_accepted(self):
+        """写错的一组不会换上，所以报错的那一行不算。句子是 utils 的 CanaryAutoConfiguration 写的。"""
+        started = 'INFO 1 --- 灰度规则：总开关开，标签 gray，灰度服务 []，名单 0 人，其余 0%，本实例是正常实例\n'
+        switched = 'INFO 1 --- 灰度规则换上新的一组：总开关开，标签 gray，灰度服务 [message, user]，名单 1 人，其余 0%，本实例是正常实例\n'
+        refused = 'ERROR 1 --- 新的灰度规则不合法（traffic.governance.canary.percent），保留原来的一组\n'
+        self.assertIsNone(canary.known_canaries('INFO 1 --- Starting\n'))
+        self.assertEqual(canary.known_canaries(started), set())
+        self.assertEqual(canary.known_canaries(started + switched + refused), {'message', 'user'})
+
+    def test_a_wait_that_fails_keeps_the_last_answer_for_the_log(self):
+        """只有状态码看不出是谁、为什么不行。正文可能带私有值，只放进 detail，由 guarded 遮过再显示。"""
+        class Stuck:
+            def __init__(self, status, document):
+                self.reply = answered(status, document)
+
+            def send(self, path):
+                return self.reply
+
+        for check, person in ((canary.recovers, Stuck(500, {'code': 'X0001'})), (canary.is_unavailable, Stuck(500, {'code': 'X0001'})),
+                              (canary.stays_down, Stuck(200, {'success': True, 'code': 'X0001'}))):
+            ticks = iter(range(0, 1000, 50))
+            instant = functools.partial(wait_until, clock=lambda: next(ticks), sleep=lambda seconds: None)
+            with self.subTest(check=check.__name__), mock.patch.object(canary, 'wait_until', instant), \
+                    self.assertRaises(StepFailed) as raised:
+                check(person, '/a', '标签')
+            self.assertIn('X0001', raised.exception.detail)
+            self.assertNotIn('X0001', str(raised.exception))
 
 
 class PublishTests(unittest.TestCase):
@@ -310,6 +363,13 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual([fleet(self.work).dubbo_lanes() for fleet in (canary.Server, canary.Cluster)], [['canary'], ['canary']])
         self.assertEqual(commands, [[['exec', '-T', 'message', 'cat', deploy.ROUTE_LOG]],
                                     [['exec', 'deployment/message', '--', 'cat', deploy.ROUTE_LOG]]])
+
+    def test_the_rules_in_use_come_from_the_console_of_the_normal_message_instance(self):
+        """结构化那份日志按白名单只留固定字段，没有正文，要看控制台那份。"""
+        log = mock.Mock(stdout='灰度规则换上新的一组：总开关开，标签 gray，灰度服务 [user]，名单 1 人，其余 0%，本实例是正常实例\n')
+        commands = [self.record(canary, name, lambda *arguments: log) for name in ('compose', 'kubectl')]
+        self.assertEqual([fleet(self.work).canaries_known_to_message() for fleet in (canary.Server, canary.Cluster)], [{'user'}, {'user'}])
+        self.assertEqual(commands, [[['logs', '--no-log-prefix', 'message']], [['logs', 'deployment/message']]])
 
     def test_a_replaced_container_is_another_instance_and_canaries_do_not_count(self):
         states = [{'service': name, 'id': name + '-1'} for name in (*SERVICES, 'user-canary')]

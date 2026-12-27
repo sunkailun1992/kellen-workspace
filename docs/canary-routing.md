@@ -33,7 +33,7 @@ SERVER_PORT=17400 python3 scripts/run-observed-jar.py message <message 仓库的
 1. 开：先起灰度实例，再把服务加进 `services`，最后加名单或比例。
 2. 关：先清空名单和比例，再从 `services` 去掉，最后停灰度实例。
 
-message 收消息，另外多几步（设灰度消费组的起点，看两个消费组有没有积压），少做一步可能有灰度消息两边都不处理，见 CANARY_SPEC 的「消息」。NAS 上的消息队列不归 utils 那份编排管，看积压、设起点用本机私有工具目录里的脚本。
+message 收消息，另外多几步（设灰度消费组的起点，看两个消费组有没有积压，关的时候再看死信有没有变多），少做一步可能有灰度消息两边都不处理，见 CANARY_SPEC 的「消息」。NAS 上的消息队列不归 utils 那份编排管，看积压、设起点用本机私有工具目录里的脚本。
 
 规则改在私有的环境参数文件里（`GITHUB_CANARY_SERVICES`、`GITHUB_CANARY_USERS`、`GITHUB_CANARY_PERCENT`），再照 utils 的 `ops/nacos/README.md` 渲染、发布。登录名只写在那里和 Nacos，不进仓库。
 
