@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts' / 'e2e'))
 import canary
 import common
+import deploy
 from common import SERVICES, StepFailed, Workdir, wait_until
 from net import Reply
 
@@ -29,6 +30,7 @@ class Fleet:
         self.flaws, self.events = set(flaws), []
         self.running, self.services, self.users, self.percent = set(), (), (), 0
         self.accounts, self.received, self.waiting = {}, Counter(), []
+        self.normal, self.lanes, self.failed_once = dict.fromkeys(SERVICES, '第一个'), [], False
 
     # ---------- 与真实部署相同的几个动作 ----------
 
@@ -40,6 +42,8 @@ class Fleet:
     def start(self, *services):
         self.events.append(('起', *services))
         self.running |= set(services)
+        if 'replaces-a-normal-instance' in self.flaws:
+            self.normal['rag'] = '第二个'
         if 'message' in services:
             arrived, self.waiting = self.waiting, []
             self.received.update(arrived * (2 if 'delivers-twice' in self.flaws else 1))
@@ -55,6 +59,15 @@ class Fleet:
     def letters(self, user_id):
         return self.received[user_id]
 
+    def pending(self):
+        return 'rag' if 'a-normal-instance-goes-down' in self.flaws else ''
+
+    def instances(self):
+        return dict(self.normal)
+
+    def dubbo_lanes(self):
+        return list(self.lanes)
+
     # ---------- 请求 ----------
 
     def chosen(self, name):
@@ -67,6 +80,9 @@ class Fleet:
             return 'stable'
         if service in self.running:
             return 'canary'
+        if 'falls-back-after-one-failure' in self.flaws and ('停', 'user') in self.events:
+            self.failed_once, again = True, self.failed_once
+            return 'stable' if again else None
         return 'stable' if 'falls-back' in self.flaws else None
 
     def send(self, name, path, payload=None, headers=None):
@@ -80,10 +96,13 @@ class Fleet:
         if path.endswith('/auth/manage/users'):
             return self.create(marked, payload)
         if '/rpc-test/users/' in path:
+            # 去 user 有两跳：先经内部 HTTP 换事务令牌，再发 Dubbo。
             if lane == 'stable' and 'mark-is-lost' in self.flaws:
                 marked = False
             if self.lane('user', marked) is None:
                 return answered(200, {'success': False, 'code': 500})
+            if lane == 'stable':
+                self.lanes.append(self.lane('user', marked and 'dubbo-loses-the-mark' not in self.flaws))
             return answered(200, {'success': True, 'data': {'id': path.split('/users/')[1].split('?')[0]}})
         return answered(200, {'success': True, 'data': '0'})
 
@@ -116,7 +135,7 @@ class ScenarioTests(unittest.TestCase):
 
         with contextlib.redirect_stdout(io.StringIO()) as output, mock.patch.object(canary, 'pause', sleep), \
                 mock.patch.object(canary, 'wait_until', functools.partial(wait_until, clock=lambda: self.now, sleep=sleep)):
-            canary.play(self.fleet, Person(self.fleet, 'listed'), Person(self.fleet, 'other'))
+            canary.rehearse(self.fleet, Person(self.fleet, 'listed'), Person(self.fleet, 'other'))
         return output.getvalue()
 
     def test_the_specified_behaviour_goes_all_the_way(self):
@@ -133,9 +152,11 @@ class ScenarioTests(unittest.TestCase):
 
     def test_every_defect_stops_the_run_at_the_step_that_is_about_it(self):
         for flaw, step in (('falls-back', '灰度实例没起来'), ('names-are-case-sensitive', '灰度实例没起来'),
-                           ('client-header-is-kept', '灰度实例起来之后'), ('stable-takes-everything', '消息'),
+                           ('client-header-is-kept', '灰度实例没起来'), ('stable-takes-everything', '消息'),
                            ('dropped-while-down', '消息'), ('delivers-twice', '消息'), ('mark-is-lost', '标记'),
-                           ('rules-need-a-restart', '标记|清空名单'), ('percent-is-ignored', '比例')):
+                           ('dubbo-loses-the-mark', '标记.*Dubbo'), ('falls-back-after-one-failure', '标记.*又成功了'),
+                           ('rules-need-a-restart', '标记|清空名单'), ('percent-is-ignored', '比例'),
+                           ('a-normal-instance-goes-down', '灰度跑完之后.*rag'), ('replaces-a-normal-instance', '跑灰度期间.*rag')):
             with self.subTest(flaw=flaw), self.assertRaisesRegex(StepFailed, f'^({step})'):
                 self.play(flaw)
 
@@ -154,11 +175,24 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+def route_record(hop, mode, decision):
+    return json.dumps({'event': 'traffic.route.decision', 'traffic_route_hop': hop, 'traffic_route_mode': mode,
+                       'traffic_route_decision': decision}) + '\n'
+
+
 class OutcomeTests(unittest.TestCase):
     def test_a_200_without_success_is_not_a_success(self):
         self.assertTrue(canary.succeeded(answered(200, {'success': True})))
         for reply in (answered(200, {'success': False}), answered(200), answered(503, {'success': True})):
             self.assertFalse(canary.succeeded(reply))
+
+    def test_only_dubbo_calls_that_really_went_out_count(self):
+        """别的跳、没发出去的、别的日志都不算；正写到一半的最后一行也不能让它出错。"""
+        log = json.dumps({'log': {'level': 'INFO'}}) + '\n' + ''.join(route_record(*fields) for fields in (
+            ('http_provider', 'canary', 'selected'), ('dubbo_consumer', 'stable', 'selected'),
+            ('dubbo_consumer', 'canary', 'unavailable'), ('dubbo_consumer', 'canary', 'selected')))
+        self.assertEqual(canary.dubbo_lanes(log + '{"event": "traffic.rou'), ['stable', 'canary'])
+        self.assertEqual(canary.dubbo_lanes(''), [])
 
 
 class PublishTests(unittest.TestCase):
@@ -269,6 +303,37 @@ class DeploymentTests(unittest.TestCase):
         with mock.patch.object(canary, 'wait_until', functools.partial(wait_until, sleep=waits.append)):
             fleet.stop('message')
         self.assertEqual(len(waits), 1)
+
+    def test_the_route_records_come_from_the_normal_message_instance(self):
+        log = mock.Mock(stdout=route_record('dubbo_consumer', 'canary', 'selected'))
+        commands = [self.record(canary, name, lambda *arguments: log) for name in ('compose', 'kubectl')]
+        self.assertEqual([fleet(self.work).dubbo_lanes() for fleet in (canary.Server, canary.Cluster)], [['canary'], ['canary']])
+        self.assertEqual(commands, [[['exec', '-T', 'message', 'cat', deploy.ROUTE_LOG]],
+                                    [['exec', 'deployment/message', '--', 'cat', deploy.ROUTE_LOG]]])
+
+    def test_a_replaced_container_is_another_instance_and_canaries_do_not_count(self):
+        states = [{'service': name, 'id': name + '-1'} for name in (*SERVICES, 'user-canary')]
+        checks = mock.Mock(container_states=lambda docker, project: states,
+                           container_snapshot=lambda states: {state['service']: state['id'] for state in states})
+        with mock.patch.object(canary, 'utils_checks', lambda: checks):
+            before = canary.Server(self.work).instances()
+            states[SERVICES.index('rag')]['id'] = 'rag-2'
+            after = canary.Server(self.work).instances()
+        self.assertEqual(before, {service: service + '-1' for service in SERVICES})
+        self.assertEqual([service for service in SERVICES if after[service] != before[service]], ['rag'])
+
+    def test_a_replaced_pod_is_another_instance_and_canaries_do_not_count(self):
+        names = (*SERVICES, 'user-canary')
+        deployments = [{'metadata': {'name': name}, 'spec': {
+            'selector': {'matchLabels': {'app.kubernetes.io/name': name}},
+            'template': {'spec': {'serviceAccountName': name.removesuffix('-canary')}}}} for name in names]
+        pods = [{'metadata': {'uid': name + '-1', 'labels': {'app.kubernetes.io/name': name}}} for name in names]
+        self.record(canary, 'kubectl_json', lambda verb, kind: {'items': {'deployments': deployments, 'pods': pods}[kind]})
+        before = canary.Cluster(self.work).instances()
+        pods[SERVICES.index('rag')]['metadata']['uid'] = 'rag-2'
+        after = canary.Cluster(self.work).instances()
+        self.assertEqual(before, {service: [service + '-1'] for service in SERVICES})
+        self.assertEqual([service for service in SERVICES if after[service] != before[service]], ['rag'])
 
     def test_removing_installs_the_chart_without_them(self):
         fleet = self.cluster()

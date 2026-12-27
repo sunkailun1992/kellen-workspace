@@ -11,7 +11,7 @@
 - 环境文件可以提供当前消费方的真实 provider key 或 LiteLLM 应用 key；入口不执行模型调用、不自动更改 Nacos、不推定业务已切换到 LiteLLM。
 
 - 服务专属凭据（2026-11-20 第5阶段）：`GITHUB_KEYCLOAK_GATEWAY_CLIENT_SECRET` 只给 gateway，`GITHUB_KEYCLOAK_AI_CLIENT_SECRET` 只给 ai，`GITHUB_KEYCLOAK_RAG_CLIENT_SECRET` 只给 rag，`GITHUB_KEYCLOAK_USER_ADMIN_CLIENT_SECRET` 只给 user；`GITHUB_ROCKETMQ_USER_*` 只给 user，`GITHUB_ROCKETMQ_MESSAGE_*` 只给 message；`GITHUB_NACOS_ADMIN_*` 只给运维脚本、不进任何服务。`GITHUB_ROCKETMQ_HOST/PORT` 这类地址与服务用的 `GITHUB_NACOS_USERNAME/PASSWORD` 照常分发给全部服务（地址在发布时渲染进 Nacos 的共享地址表，见下）。
-- 运行时环境键（2026-11-21 第5阶段；2026-12-25 随 utils 2.6.0 调整）：Nacos 里只放占位符的四个 Keycloak 客户端密钥与四个模型 key（`GITHUB_GOOGLE_API_KEY`、`GITHUB_DEEPSEEK_API_KEY`、`GITHUB_QWEN_API_KEY` 只给 ai-agent，`GITHUB_RAG_QWEN_API_KEY` 只给 rag），以及登录 Nacos 用的 `GITHUB_NACOS_USERNAME/PASSWORD`，只能由服务进程环境提供。地址不在此列：Keycloak 签发地址、OpenBao 地址、模型入口地址、RAG 引擎地址、网关对外地址等都在发布时从环境的私有输入渲染进 Nacos 的共享地址表 `reuse-configuration.yaml`，换服务器只改那一处再重新发布。例外是 OpenBao 地址：私有 JSON 里还留着 `FLEET_SECURITY_IDENTITY_OPENBAO_URI` 的服务会盖过地址表，换地址时要一并删掉或改掉（见「每服务私有 JSON」）。Jar/CLI 经受管 application.properties 拿到；IDEA 原生入口不挂 JVM 参数、不加载该文件，改由每服务原生 env 文件提供，范围与 application.properties 相同（客户端密钥只给各自服务，没有声明消费者的 Keycloak 键不进任何 env 文件）。连哪个环境由 Nacos 的地址（`GITHUB_NACOS_SERVER_ADDR`）、命名空间（`GITHUB_NACOS_NAMESPACE`）、分组（`GITHUB_NACOS_GROUP`）、账号与口令这五个变量决定：给了就以变量为准，没给的用服务仓库那份 `application-prod.yml` 里的缺省值（分组不给就是 `DEFAULT_GROUP`，见「三种启动入口用同一组变量名」）；本机托管入口另外核对 dev.env 里写明 `GITHUB_NACOS_NAMESPACE=github-dev`。服务仓库根目录被 Git 忽略的 `config/application-prod.yml` 可有可无，只在一台机器要临时改连别处时才放。
+- 运行时环境键（2026-11-21 第5阶段；2026-12-25 随 utils 2.6.0 调整）：Nacos 里只放占位符的四个 Keycloak 客户端密钥与四个模型 key（`GITHUB_GOOGLE_API_KEY`、`GITHUB_DEEPSEEK_API_KEY`、`GITHUB_QWEN_API_KEY` 只给 ai-agent，`GITHUB_RAG_QWEN_API_KEY` 只给 rag），以及登录 Nacos 用的 `GITHUB_NACOS_USERNAME/PASSWORD`，只能由服务进程环境提供。地址不在此列：Keycloak 签发地址、OpenBao 地址、模型入口地址、RAG 引擎地址、网关对外地址等都在发布时从环境的私有输入渲染进 Nacos 的共享地址表 `reuse-configuration.yaml`，换服务器只改那一处再重新发布。例外是 OpenBao 地址：私有 JSON 里还留着 `FLEET_SECURITY_IDENTITY_OPENBAO_URI` 的服务会盖过地址表，换地址时要一并删掉或改掉（见「每服务私有 JSON」）。Jar/CLI 经受管 application.properties 拿到；IDEA 原生入口不挂 JVM 参数、不加载该文件，改由每服务原生 env 文件提供，范围与 application.properties 相同（客户端密钥只给各自服务，没有声明消费者的 Keycloak 键不进任何 env 文件）。连哪个环境由 Nacos 的地址（`GITHUB_NACOS_SERVER_ADDR`）、命名空间（`GITHUB_NACOS_NAMESPACE`）、分组（`GITHUB_NACOS_GROUP`）、账号与口令这五个变量决定：给了就以变量为准，没给的用服务仓库那份 `application-prod.yml` 里的缺省值（分组不给就是 `DEFAULT_GROUP`，见「三种启动入口用同一组变量名」）；本机托管入口另外核对 dev.env 里写明 `GITHUB_NACOS_NAMESPACE=github-dev`。要临时改连别处，改 dev.env 里的这几个键；服务仓库根目录被 Git 忽略的 `config/application-*.yml` 不再用，有就移走，Spring 仍会读它。
 
 代码策略在 `scripts/service_runtime_environment.py`。名称区别于本机临时运维 helper，避免动态导入时与其它同名 `service_environment` 模块冲突。
 
@@ -83,7 +83,7 @@ IntelliJ IDEA 官方支持 Application/Spring Boot 的原生 env 文件，无需
 </option>
 ```
 
-这是 XCollection v1 形状，不是 list wrapper。每服务生成独立 0600 `.env`：本服务私有 JSON 的键，加上 dev.env 中本服务的运行时环境键（见上）。XML 中不出现环境值；不会写入 `.sh`/`.bat` 等可执行 env 脚本。
+这是 XCollection v1 形状，不是 list wrapper。每服务生成独立 0600 `.env`：本服务私有 JSON 的键，加上 dev.env 中本服务的运行时环境键（见上）；网关的那份另有三项本机差别：只听 `127.0.0.1`、不登记到 Nacos、开放接口文档。XML 中不出现环境值；不会写入 `.sh`/`.bat` 等可执行 env 脚本。
 
 沿用 `configure-idea-observed.py --dry-run` 生成完整候选，再用当前 workspace/tools SHA 做 CAS。可通过重复 `--service-env service=/absolute/file.json` 提供本次 map；实际路径、IDE XML 和绑定不在本次源码任务中应用。既有 envFilePaths 若指向未知用户文件、脚本或多文件组合，会保留原文件并拒绝迁移，不读取或接管这些文件。等价受管路径的 IDEA 宏形式保留。
 
@@ -97,8 +97,8 @@ IntelliJ IDEA 官方支持 Application/Spring Boot 的原生 env 文件，无需
 
 | 入口 | 运行时环境键从哪里来 |
 |---|---|
-| IDEA 原生 Run/Debug | 每服务原生 env 文件，Before launch 每次从 dev.env 重新生成；私有 JSON 的键也写在这份文件里 |
-| `run-observed.py` / `run-observed-jar.py` | 受管 application.properties（`-Dspring.config.additional-location`）；私有 JSON 的键进目标 OS 环境 |
+| IDEA 原生 Run/Debug | 每服务原生 env 文件，Before launch 每次从 dev.env 重新生成；私有 JSON 的键与网关的三项本机差别也写在这份文件里 |
+| `run-observed.py` / `run-observed-jar.py` | 受管 application.properties（`-Dspring.config.additional-location`），网关的三项本机差别也写在里面；私有 JSON 的键进目标 OS 环境 |
 | 容器镜像（服务器上的 Compose、Kubernetes） | 同名 OS 环境变量（compose `env_file` / `secrets`、Kubernetes Secret），不新增镜像专用的配置名 |
 
 Nacos 里的 `${GITHUB_KEYCLOAK_*_CLIENT_SECRET}`、模型 key 与应用 yml 里的 `${GITHUB_NACOS_SERVER_ADDR}`、`${GITHUB_NACOS_NAMESPACE}`、`${GITHUB_NACOS_USERNAME}` 等占位符在三种入口里按同一个名字解析，本机文件只是给这些名字赋值，不引入只有本机才认的配置键。

@@ -61,7 +61,13 @@ tasks.register('plainJava', JavaExec)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('既有 JVM/业务参数覆盖受控观测配置', result.stdout, f'override case {index}')
             self.assertNotIn('SYNTHETIC_PRIVATE_OVERRIDE', result.stdout)
-        build.write_text(original + "\ntasks.named('bootRun') { jvmArgs '-Xmx64m', '-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0'; args '--business.fixture=ok' }\n")
+        # 只听本机这类差别由受管配置给网关，不许参数盖过去；别的服务自己的监听地址不管。
+        with (self.root / 'gateway/build.gradle').open('a') as stream:
+            stream.write("\ntasks.named('bootRun') { args '--server.address=0.0.0.0' }\n")
+        result = self.gradle('-I', 'scripts/observability.init.gradle', ':gateway:bootRun')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('既有 JVM/业务参数覆盖受控观测配置', result.stdout)
+        build.write_text(original + "\ntasks.named('bootRun') { jvmArgs '-Xmx64m', '-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0'; args '--business.fixture=ok', '--server.address=127.0.0.1' }\n")
         result = self.gradle('-I', 'scripts/observability.init.gradle', ':rag:bootRun')
         self.assertNotEqual(result.returncode, 0)
         # 普通业务/调试参数通过冲突门禁，但缺私有 binding 必须在 JVM 前明确失败。

@@ -128,6 +128,36 @@ class RuntimePreparationTests(unittest.TestCase):
                                   if line.startswith(("server.address=", "spring.cloud.nacos.", "gateway."))], [], service)
                 self.assertEqual(Path(receipt["service_env_config"]).read_text(), "")
 
+    def test_canary_instance_never_collides_with_the_normal_instance_on_the_same_machine(self):
+        # 灰度实例与正常实例常在同一台机器上：私有文件、日志与固定端口都不能撞；是不是灰度只由 APP_ENV 决定，旧 shell 里的同名变量不算。
+        with self.assertRaises(ValueError):
+            runtime.prepare("gateway", "1.7.0", **self.inputs, canary=True)  # 网关负责选路，没有灰度实例
+        self.assertFalse(self.inputs["state_dir"].exists())
+        for service in sorted(set(runtime.SERVICES) - {"gateway"}):
+            with self.subTest(service=service):
+                normal = runtime.prepare(service, "1.7.0", **self.inputs)
+                before = {key: Path(normal[key]).read_bytes() for key in ("app_config", "agent_config", "service_env_config")}
+                canary = runtime.prepare(service, "1.8.0", **self.inputs, canary=True)
+                for key, content in before.items():
+                    self.assertNotEqual(canary[key], normal[key])
+                    self.assertEqual(Path(normal[key]).read_bytes(), content)
+                app = Path(canary["app_config"]).read_text()
+                self.assertIn(f"/logs/{service}-canary.json\n", app)
+                self.assertIn("spring.application.version=1.8.0\n", app)
+                self.assertIsNone(canary["rpc_port"])
+                self.assertEqual([line for line in app.splitlines()
+                                  if line.startswith(("dubbo.protocol.port=", "management.server."))], [])
+                # 服务名不变，链路与日志按版本和灰度字段区分。
+                self.assertIn(f"otel.service.name={service}\n", Path(canary["agent_config"]).read_text())
+                self.assertEqual(runtime.launch_environment({"APP_ENV": "rogue"}, service, canary), {"APP_ENV": "prod,canary"})
+                self.assertEqual(runtime.launch_environment({"APP_ENV": "rogue"}, service, normal), {})
+
+    def test_gradle_entry_guards_the_same_local_properties(self):
+        script = (ROOT / "scripts/observability.init.gradle").read_text(encoding="utf-8")
+        for service, values in runtime.LOCAL_PROPERTIES.items():
+            names = ", ".join(repr("".join(char for char in name if char.isalnum()).lower()) for name in values)
+            self.assertIn(f"{service}: [{names}]", script)
+
     def test_local_yaml_owns_only_nacos_address_and_service_account_comes_from_dev_env(self):
         # Nacos 开鉴权后服务账号口令只有 dev.env 一个私有来源；本地引导 yml 只决定地址与分组，不再各存一份口令。
         self.assertEqual(runtime.LOCAL_NACOS_CONNECTION_KEYS,

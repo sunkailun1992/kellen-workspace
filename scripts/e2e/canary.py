@@ -2,17 +2,19 @@
 """灰度：给 user 与 message 各加一个灰度实例，核对谁走灰度、谁走正常，以及灰度实例不在的时候会怎样。冒烟通过之后跑。
 
 两个人：甲在名单里，乙不在。乙就是冒烟建的那个用户，甲在这里另建一个。
-走的是哪种实例全靠行为判断，不看日志：把一个实例停掉，谁的请求跟着失败，谁走的就是它。
+走的是哪种实例靠行为判断：把一个实例停掉，谁的请求跟着失败，谁走的就是它。第四步例外，还要看 message 自己的选路记录：
+它去 user 有两跳，先经内部 HTTP 换事务令牌，再发 Dubbo，光看成败分不清标记丢在哪一跳。
 
-  一  名单里有甲、灰度实例还没起来：甲的请求回 503，不悄悄落到正常实例
-  二  灰度实例起来：甲恢复；乙自己带一个灰度凭据头也照样走正常实例
-  三  停掉 message 的灰度实例：甲触发的消息留着等它，它回来后恰好处理一次；乙触发的消息照常由正常实例处理
-  四  规则里只留 user：甲的请求经过正常的 message 再去 user 时，灰度标记不丢
+  一  名单里有甲、灰度实例还没起来：甲的请求回 503，不悄悄落到正常实例；乙照常，自己带一个灰度凭据头也照常
+  二  灰度实例起来：甲恢复，乙照常
+  三  停掉 message 的灰度实例：甲触发的消息留着等它，它回来后处理；乙触发的消息照常由正常实例处理；每人都只有一封
+  四  规则里只留 user：甲的请求经过正常的 message 再去 user 时，灰度标记不丢，Dubbo 那一跳选的也是灰度实例
   五  user 的灰度实例停着，清空名单：甲立刻恢复
   六  比例调到 100：乙也走灰度，灰度实例不在，所以回 503
   七  规则全部清空：两个人都正常
 
-乙在前五步里一次都不许失败，也不重试。规则与做法见 utils 的 docs/ai-coding/CANARY_SPEC.md。
+乙在前五步里一次都不许失败，也不重试。跑完再核对 9 个正常实例还是原来那一批，没有重启也没有被换掉。
+规则与做法见 utils 的 docs/ai-coding/CANARY_SPEC.md。
 """
 import argparse
 import json
@@ -23,8 +25,9 @@ import time
 
 from cluster import kubectl, kubectl_json
 from common import (ENVIRONMENT, IMAGE_TAG, READY_TIMEOUT_SECONDS, SERVICES, UTILS, StepFailed, Workdir, guarded,
-                    middleware_parameters, run, wait_until, write_private)
-from deploy import chart_overrides, compose, install_chart, pending_containers, pending_deployments
+                    middleware_parameters, run, utils_checks, wait_until, write_private)
+from deploy import (ROUTE_LOG, SERVICES_PROJECT, chart_overrides, compose, deployments_by_service, install_chart, pending_containers,
+                    pending_deployments, selects)
 from net import request
 from smoke import RESOURCES, SEED_TENANT, UNREAD_COUNT, authenticated_calls, authorized, gateway, plant, psql, user_token
 
@@ -62,6 +65,23 @@ def is_unavailable(person, path, label):
     until(lambda: None if (reply := person.send(path)).status == 503 else f'HTTP 503（最近一次是 {reply.status}）', label)
 
 
+def stays_down(person, path, label):
+    """等到第一次失败，再看它是不是一直失败：失败过一次就改去正常实例，也是落回。"""
+    until(lambda: '一次失败' if succeeded(person.send(path)) else None, label)
+    for _ in range(3):
+        pause(2)
+        if succeeded(person.send(path)):
+            raise StepFailed(f'{label}：失败过一次之后又成功了')
+
+
+def dubbo_lanes(log):
+    """结构化日志里，这个实例发出去的 Dubbo 调用依次选了哪种实例。最后一行可能正写到一半，不看。"""
+    records = [json.loads(line) for line in log.split('\n')[:-1] if line]
+    return [record['traffic_route_mode'] for record in records
+            if (record.get('event'), record.get('traffic_route_hop'), record.get('traffic_route_decision'))
+            == ('traffic.route.decision', 'dubbo_consumer', 'selected')]
+
+
 def unaffected(person, path, label, **options):
     """只发一次，不成功就算没通过：重试会把“偶尔走错”盖过去。"""
     reply = person.send(path, **options)
@@ -71,6 +91,19 @@ def unaffected(person, path, label, **options):
 
 
 # ---------- 七步 ----------
+
+def rehearse(fleet, listed, other):
+    """跑完七步，再核对 9 个正常实例还是原来那一批：最后还就绪不够，中途重启过、被换掉过也算没通过。"""
+    before = fleet.instances()
+    play(fleet, listed, other)
+    waiting = fleet.pending()
+    if waiting:
+        raise StepFailed('灰度跑完之后，这些正常实例不就绪了：' + waiting)
+    after = fleet.instances()
+    replaced = [service for service in SERVICES if after[service] != before[service]]
+    if replaced:
+        raise StepFailed('跑灰度期间，这些正常实例被重启或换掉过：' + '、'.join(replaced))
+
 
 def play(fleet, listed, other):
     # 名单里故意写成大写：登录名不分大小写。
@@ -83,14 +116,15 @@ def play(fleet, listed, other):
     for service, path in CALLS.items():
         is_unavailable(listed, path, f'{label}：名单里的人调 {service}')
         unaffected(other, path, label)
-    print('一通过：灰度实例没起来，名单里的人调 user 与 message 都回 503，别人不受影响')
+        unaffected(other, path, label + '，自己带灰度凭据头', headers={GRANT_HEADER: 'forged'})
+    print('一通过：灰度实例没起来，名单里的人调 user 与 message 都回 503；别人不受影响，自己带凭据头也进不了灰度')
 
     label = '灰度实例起来之后'
     fleet.start('user', 'message')
     for service, path in CALLS.items():
         recovers(listed, path, f'{label}：名单里的人调 {service}')
-        unaffected(other, path, label + '，自己带灰度凭据头', headers={GRANT_HEADER: 'forged'})
-    print('二通过：灰度实例起来后名单里的人恢复；自己带凭据头进不了灰度')
+        unaffected(other, path, label)
+    print('二通过：灰度实例起来后名单里的人恢复，别人照常')
 
     label = '消息'
     fleet.stop('message')
@@ -106,17 +140,20 @@ def play(fleet, listed, other):
     counts = fleet.letters(held), fleet.letters(usual)
     if counts != (1, 1):
         raise StepFailed(f'{label}：两封欢迎信都应恰好一封，实际 {counts[0]} 与 {counts[1]}')
-    print('三通过：灰度实例停着时归它的消息留着，回来后恰好处理一次；别人的消息照常')
+    print('三通过：灰度实例停着时归它的消息留着，回来后由它处理；别人的消息照常；每人都只有一封')
 
     label = '标记'
     path = SECOND_HOP.format(other.user_id)
     fleet.rules(('user',), names)   # 先从规则里去掉，再停实例
     fleet.stop('message')
+    before = fleet.dubbo_lanes().count('canary')
     recovers(listed, path, f'{label}：message 不再有灰度实例，名单里的人应经正常的 message 去灰度的 user')
+    until(lambda: None if fleet.dubbo_lanes().count('canary') > before else '一条选了灰度实例的记录',
+          f'{label}：正常的 message 发 Dubbo 时把标记弄丢了')
     fleet.stop('user')
-    until(lambda: '一次失败' if succeeded(listed.send(path)) else None, f'{label}：停掉 user 的灰度实例后应跟着失败')
+    stays_down(listed, path, f'{label}：停掉 user 的灰度实例后应一直失败')
     unaffected(other, path, label)
-    print('四通过：灰度标记经过正常的 message 之后还在')
+    print('四通过：灰度标记经过正常的 message 之后还在，去 user 的 Dubbo 调用选的也是灰度实例')
 
     label = '清空名单'
     fleet.rules(('user',))
@@ -242,6 +279,14 @@ class Server(Fleet):
     def pending(self):
         return pending_containers(self.work, SERVICES)
 
+    def instances(self):
+        checks = utils_checks()
+        snapshot = checks.container_snapshot(checks.container_states(checks.Docker(), SERVICES_PROJECT))
+        return {service: snapshot[service] for service in SERVICES}
+
+    def dubbo_lanes(self):
+        return dubbo_lanes(compose(self.work, 'exec', '-T', 'message', 'cat', ROUTE_LOG, label='读 message 的选路记录').stdout)
+
 
 class Cluster(Fleet):
     """kind 集群：灰度实例由 chart 加出来，停和起只改它的副本数。"""
@@ -281,6 +326,14 @@ class Cluster(Fleet):
     def pending(self):
         return pending_deployments(self.work, SERVICES)
 
+    def instances(self):
+        deployments = deployments_by_service(kubectl_json(self.work, 'get', 'deployments'))
+        pods = kubectl_json(self.work, 'get', 'pods')['items']
+        return {service: sorted(pod['metadata']['uid'] for pod in pods if selects(deployments[service], pod)) for service in SERVICES}
+
+    def dubbo_lanes(self):
+        return dubbo_lanes(kubectl(self.work, 'exec', 'deployment/message', '--', 'cat', ROUTE_LOG).stdout)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -290,13 +343,9 @@ def main():
     fleet = {'kind': Cluster, 'server': Server}[target](work)
     plant(work, work.canary_seed)
     with gateway(work, target) as base:
-        other = Caller(work, base, work.seed)
-        play(fleet, Caller(work, base, work.canary_seed), other)
-        waiting = fleet.pending()
-        if waiting:
-            raise StepFailed('灰度跑完之后，这些正常实例不就绪了：' + waiting)
+        rehearse(fleet, Caller(work, base, work.canary_seed), Caller(work, base, work.seed))
         authenticated_calls(base, user_token(work))
-    print(f'灰度跑完：{len(SERVICES)} 个正常实例一直就绪，没有重启过')
+    print(f'灰度跑完：{len(SERVICES)} 个正常实例还是原来那一批，没有重启也没有被换掉')
 
 
 if __name__ == '__main__':

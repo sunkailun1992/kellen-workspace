@@ -49,6 +49,8 @@ PERSONAL_ENVIRONMENT = "github-dev"
 # 仓库里的引导配置按服务器写。网关在本机有三处不同：主端口只听本机、不登记到 Nacos、开放接口文档。
 LOCAL_PROPERTIES = {"gateway": {"server.address": "127.0.0.1", "spring.cloud.nacos.discovery.register-enabled": "false",
                                 "gateway.exposure.api-docs-enabled": "true"}}
+# 灰度实例的 profile：在正常实例那一份之上再加 canary 段。
+CANARY_PROFILES = "prod,canary"
 IDE_IDENTITY_ENV_NAMES = frozenset({"GITHUB_ACTUATOR_TOKEN", "GITHUB_NACOS_SERVER_ADDR", "GITHUB_NACOS_NAMESPACE",
                                    "GITHUB_NACOS_GROUP", "GITHUB_NACOS_USERNAME", "GITHUB_NACOS_PASSWORD"})
 # 源码工作目录的私有引导 yml 只决定 Nacos 地址与分组这类非机密连接信息。第5阶段 Nacos 开鉴权后，服务账号口令
@@ -378,9 +380,13 @@ def configure_binding(runtime_env, dev_env, state_dir, root=ROOT, service_envs=N
 
 
 def prepare(service, version, runtime_env, dev_env, state_dir, write=True, service_envs=None,
-            service_env_file=None, local_repo=None):
+            service_env_file=None, local_repo=None, canary=False):
+    """canary=True 准备的是和正常实例同机的灰度实例：文件与日志另放一份，不占正常实例固定的 Dubbo 端口与管理端口。"""
     if service not in SERVICES or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}", version):
         raise ValueError("service or version invalid")
+    if canary and service == "gateway":
+        raise ValueError("gateway routes the traffic and has no canary instance")
+    instance = f"{service}-canary" if canary else service
     environment, agent, privacy = runtime_inputs(runtime_env, dev_env)
     overrides,env_metadata=service_env.select_environment(service,service_envs,service_env_file)
     # 原生 env 文件是 IDEA 入口唯一的进程环境来源：本服务私有 JSON 的键、dev.env 中只能由进程环境提供的运行时键，加上本机与服务器的差别。
@@ -389,7 +395,7 @@ def prepare(service, version, runtime_env, dev_env, state_dir, write=True, servi
     bootstrap = validate_private_bootstrap(local_repo) if local_repo is not None else []
     local_nacos_yaml = bool(bootstrap) and all(path.suffix in {".yml", ".yaml"} for path in bootstrap)
     state = Path(state_dir).absolute()
-    directory = state / "prepared" / service
+    directory = state / "prepared" / instance
     logs = state / "logs"
     secure_directory(state, create=write)
     secure_directory(directory, create=write)
@@ -401,7 +407,7 @@ def prepare(service, version, runtime_env, dev_env, state_dir, write=True, servi
             app.pop(key, None)
     app.update({**LOCAL_PROPERTIES.get(service, {}), "GITHUB_NACOS_NAMESPACE": PERSONAL_ENVIRONMENT,
                 "security.actuator.token": environment["GITHUB_ACTUATOR_TOKEN"],
-                "spring.application.version": version, "logging.file.name": str(logs / f"{service}.json"),
+                "spring.application.version": version, "logging.file.name": str(logs / f"{instance}.json"),
                 "logging.structured.format.file": "ecs", "logging.structured.format.console": "ecs",
                 "logging.structured.json.include": SAFE_FIELDS,
                 # 固定 SPI 逐键合并安全字段，避免 agent MDC 与业务 KVP 重名使 ECS 整条丢失。
@@ -413,10 +419,11 @@ def prepare(service, version, runtime_env, dev_env, state_dir, write=True, servi
                 "fleet.observability.max-body-bytes": "8192",
                 "fleet.observability.max-ai-content-characters": "2048",
                 "fleet.observability.ai-content-enabled": "false"})
-    rpc_port = RPC_PORTS.get(service)
+    # 灰度实例的 Dubbo 端口由系统现分（Nacos 里写的 -1），也不另开管理端口：两种固定端口都被正常实例占着。
+    rpc_port = None if canary else RPC_PORTS.get(service)
     if rpc_port is not None:
         app["dubbo.protocol.port"] = str(rpc_port)
-    if service in {"gateway", "ai-agent"}:
+    if service in {"gateway", "ai-agent"} and not canary:
         address = ipaddress.ip_address(environment["FLEET_MANAGEMENT_BIND_ADDRESS"])
         if not address.is_private or address.is_unspecified or address.is_loopback:
             raise ValueError("management interface must be an explicit private address")
@@ -448,7 +455,7 @@ def prepare(service, version, runtime_env, dev_env, state_dir, write=True, servi
         write_private(app_config, properties(app))
         write_private(service_config,native_contents)
     # 回执只有文件路径、版本、固定开关和项目配置键名；令牌、地址等值不回显。
-    return {"service": service, "version": version, "rpc_port": rpc_port, "files_written": write,
+    return {"service": service, "version": version, "canary": canary, "rpc_port": rpc_port, "files_written": write,
             "agent": str(agent), "privacy": str(privacy),
             "agent_config": str(agent_config), "app_config": str(app_config),
             "service_env_config":str(service_config),"service_env_sha256":hashlib.sha256(native_contents.encode("utf-8")).hexdigest(),
@@ -464,7 +471,9 @@ def launch_environment(base, service, receipt):
     if receipt.get("service")!=service:raise service_env.EnvironmentError("SERVICE_ENV_SCOPE_INVALID")
     metadata=receipt.get("service_environment")
     overrides=service_env.load_service_environment(metadata["path"],service,metadata["sha256"])[0] if metadata else {}
-    return service_env.process_environment(controlled_environment(base,service),service,overrides)
+    environment=service_env.process_environment(controlled_environment(base,service),service,overrides)
+    # 终端里带来的 APP_ENV 上面已经去掉；起的是不是灰度实例，只由启动器的开关决定。
+    return {**environment,"APP_ENV":CANARY_PROFILES} if receipt.get("canary") else environment
 
 
 def idea_service_environment(config, receipt, root=ROOT, update=False):

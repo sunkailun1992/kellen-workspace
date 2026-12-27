@@ -1,12 +1,15 @@
 """独立 Java21 进程核对 Jar 入口的配置传递；不替代正式 OTel/Boot 端到端验收。"""
+import contextlib
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import threading
 import tempfile
 import time
@@ -135,6 +138,71 @@ class ImmutableJarTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.freeze()
         self.assertEqual(self.target.read_bytes(), b"OTHER_WRITER")
+
+
+class CanaryJarTests(unittest.TestCase):
+    """本机起灰度实例的开关：替身接住 exec，只核交给 JVM 的参数与环境。"""
+
+    def setUp(self):
+        runtime_tests.RuntimePreparationTests.setUp(self)
+        self.artifact = self.root / "message.jar"
+        with zipfile.ZipFile(self.artifact, "w") as jar:
+            jar.writestr("META-INF/MANIFEST.MF", "Start-Class: com.kellen.MessageApplication\nImplementation-Version: 1.8.0\n")
+
+    def launch(self, *options, service="message", port="17400"):
+        arguments = ["run-observed-jar.py", service, str(self.artifact), "--runtime-env", str(self.env),
+                     "--dev-env", str(self.dev), "--state-dir", str(self.root / "state"), *options]
+        environment = {key: value for key, value in os.environ.items() if key != "SERVER_PORT"}
+        environment.update({"APP_ENV": "rogue"} if port is None else {"APP_ENV": "rogue", "SERVER_PORT": port})
+        output = io.StringIO()
+        with patch.object(sys, "argv", arguments), patch.object(launcher.os, "execvpe") as started, \
+                patch.dict(os.environ, environment, clear=True), contextlib.redirect_stdout(output):
+            launcher.main()
+        return started, output.getvalue()
+
+    def refused(self, *options, **settings):
+        """用法不对就报错退出，不启动，也不留下任何文件；返回给人看的那句话。"""
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as exit_:
+            self.launch(*options, **settings)
+        self.assertEqual(exit_.exception.code, 2)
+        self.assertFalse((self.root / "state").exists())
+        return errors.getvalue()
+
+    def test_canary_switch_reaches_both_the_process_environment_and_the_private_files(self):
+        for options, profiles, directory in (((), None, "message"), (("--canary",), "prod,canary", "message-canary")):
+            with self.subTest(directory=directory):
+                started, output = self.launch(*options)
+                self.assertEqual(output, "")
+                _, command, environment = started.call_args.args
+                self.assertEqual(environment.get("APP_ENV"), profiles)
+                self.assertEqual(environment["SERVER_PORT"], "17400")
+                locations = [item for item in command if item.startswith("-Dspring.config.additional-location=")]
+                self.assertEqual(len(locations), 1)
+                self.assertTrue(locations[0].endswith(f"/state/prepared/{directory}/application.properties"), locations[0])
+
+    def test_dry_run_names_the_kind_of_instance_and_starts_nothing(self):
+        for options, canary in (((), False), (("--canary",), True)):
+            started, output = self.launch("--dry-run", *options)
+            started.assert_not_called()
+            self.assertEqual(json.loads(output)["canary"], canary)
+        self.assertFalse((self.root / "state").exists())
+
+    def test_a_misspelt_option_is_refused_and_business_arguments_only_follow_the_separator(self):
+        # 不认识的选项以前会当成业务参数交给 JVM：把 --canary 拼错，起来的就是第二个正常实例。
+        for options in (("--canray",), ("--canray", "--", "--feature.flag=on"), ("stray",)):
+            with self.subTest(options=options):
+                self.assertIn(options[0], self.refused(*options))
+        started, _ = self.launch("--canary", "--", "--feature.flag=on", "plain")
+        copied, = (self.root / "state/immutable-jars").resolve().iterdir()
+        self.assertEqual([Path(started.call_args.args[1][-3]).resolve(), *started.call_args.args[1][-2:]],
+                         [copied, "--feature.flag=on", "plain"])
+
+    def test_a_canary_needs_a_port_of_its_own_and_the_gateway_has_none(self):
+        for port in (None, ""):
+            with self.subTest(port=port):
+                self.assertIn("SERVER_PORT", self.refused("--canary", port=port))
+        self.assertIn("gateway", self.refused("--canary", service="gateway"))
 
 
 @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "Java21 fixture requires javac/java")

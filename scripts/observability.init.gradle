@@ -5,12 +5,16 @@ def observedService = System.getenv('FLEET_OBSERVABILITY_SERVICE')
 def workspaceRoot = initscript.sourceFile.parentFile.parentFile.canonicalFile
 def services = new JsonSlurper().parse(new File(workspaceRoot, 'repos.json')).repositories
         .findAll { it.kind == 'java-service' }*.name.toSet()
-def managedProperty = { raw ->
+// 网关在本机与服务器的三处差别由受管配置给，不许旧 shell 或业务参数盖过去；与 observability_runtime.LOCAL_PROPERTIES 相同。
+def localProperties = [gateway: ['serveraddress', 'springcloudnacosdiscoveryregisterenabled', 'gatewayexposureapidocsenabled']]
+def managedPropertyOf = { service, raw ->
     def normalized = raw.toLowerCase(Locale.ROOT).replaceAll('[^a-z0-9]', '')
-    ['otel', 'management', 'securityactuator', 'logging', 'github', 'appenv', 'springapplicationversion',
-     'springapplicationname', 'springapplicationjson', 'springconfig', 'springprofiles', 'aistorage', 'aimodelcontrolplane'].any { normalized.startsWith(it) }
+    normalized in localProperties.getOrDefault(service, []) ||
+            ['otel', 'management', 'securityactuator', 'logging', 'github', 'appenv', 'springapplicationversion',
+             'springapplicationname', 'springapplicationjson', 'springconfig', 'springprofiles', 'aistorage', 'aimodelcontrolplane'].any { normalized.startsWith(it) }
 }
 gradle.beforeProject { project ->
+    def managedProperty = managedPropertyOf.curry(project.name)
     if (services.contains(project.name) && (!observedService || project.name == observedService)) {
         project.tasks.withType(JavaExec).configureEach { task ->
             if (task.name == 'bootRun') {

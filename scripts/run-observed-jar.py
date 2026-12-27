@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import zipfile
 
 from observability_runtime import ROOT, SERVICES, controlled_environment, launch_environment, load_binding, prepare, secure_directory, validate_application_args
@@ -111,7 +112,7 @@ def freeze_jar(source, service, version, state_dir, write=True):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="业务参数写在 -- 之后，原样交给 JVM。")
     parser.add_argument("service", choices=SERVICES)
     parser.add_argument("jar", type=Path)
     parser.add_argument("--runtime-env", type=Path)
@@ -120,9 +121,17 @@ def main():
     parser.add_argument("--java", type=Path)
     parser.add_argument("--service-env-file",type=Path)
     parser.add_argument("--dry-run", action="store_true")
-    args, application_args = parser.parse_known_args()
+    parser.add_argument("--canary", action="store_true",
+                        help="在正常实例旁边再起一个灰度实例，要用环境变量 SERVER_PORT 给它另一个 HTTP 端口；网关没有灰度实例")
+    # 业务参数只收 -- 之后的，前面有不认识的就报错：把 --canary 拼错时不能悄悄起成第二个正常实例。
+    arguments = sys.argv[1:]
+    separator = arguments.index("--") if "--" in arguments else len(arguments)
+    args, application_args = parser.parse_args(arguments[:separator]), arguments[separator + 1:]
+    if args.canary and args.service == "gateway":
+        parser.error("gateway routes the traffic and has no canary instance")
+    if args.canary and not os.environ.get("SERVER_PORT"):
+        parser.error("set SERVER_PORT to a free port: the canary runs next to the normal instance")
     try:
-        application_args = application_args[1:] if application_args[:1] == ["--"] else application_args
         validate_application_args(application_args, service=args.service)
         artifact = args.jar.absolute()
         artifact_stat(artifact)
@@ -134,14 +143,14 @@ def main():
         if not inputs.get("dev_env"):
             raise ValueError("private dev environment required")
         # 先完成所有配置校验，再创建制品副本；dry-run 不生成目录或配置。
-        receipt = prepare(args.service, version, **inputs, write=False)
+        receipt = prepare(args.service, version, **inputs, write=False, canary=args.canary)
         artifact, digest = freeze_jar(artifact, args.service, version, inputs["state_dir"], write=not args.dry_run)
         if not args.dry_run:
-            receipt = prepare(args.service, version, **inputs, write=True)
+            receipt = prepare(args.service, version, **inputs, write=True, canary=args.canary)
         java = str(args.java or (Path(os.environ["JAVA_HOME"]) / "bin/java" if os.environ.get("JAVA_HOME") else "java"))
         command = [java, *receipt["jvm_arguments"], "-jar", str(artifact), *application_args]
         if args.dry_run:
-            print(json.dumps({"service": args.service, "version": version, "agent": "2.33.1 verified",
+            print(json.dumps({"service": args.service, "version": version, "canary": args.canary, "agent": "2.33.1 verified",
                               "privacy_extension": "0.1.2 verified", "application_argument_count": len(application_args),
                               "rpc_port": receipt["rpc_port"], "application_sha256": digest,
                               "artifact_policy": "immutable content copy", "secret_values": "not displayed", "files_written": False}))

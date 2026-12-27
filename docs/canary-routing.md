@@ -10,17 +10,30 @@
 
 ## 本机起一个灰度实例
 
-IDEA 里跑着的是正常实例。灰度实例从命令行另起，与正常实例同一份代码、同一个身份，换一个 HTTP 端口就行；Dubbo 端口缺省自动选，不会撞：
+IDEA 里跑着的是正常实例。灰度实例从命令行另起：先在 message 仓库的灰度分支上 `./gradlew bootJar`，再在本仓库根目录执行
 
 ```bash
-cd utils
-SERVER_PORT=17400 python3 ops/scripts/start_service.py message --canary --env-file <私有的环境参数文件>
+SERVER_PORT=17400 python3 scripts/run-observed-jar.py message <message 仓库的真实路径>/build/libs/message.jar --canary
 ```
+
+产物固定叫 `message.jar`，不带版本号。IDEA 正开着的那个检出不要切分支去打包，另开一个 worktree：切了分支，IDEA 里的正常实例下次启动就成了新版本。
+
+服务身份、私有配置与观测都和正常实例一样由启动器准备好，不会互相影响：HTTP 端口用 `SERVER_PORT` 换一个，不给会报错；Dubbo 端口自动选；配置与日志放在自己的 `prepared/message-canary/` 和 `logs/message-canary.json`。要停就在那个终端按 Ctrl+C。
+
+几处和正常实例不同，看效果时要留意：
+
+- 日志与链路里两种实例的服务名一样，靠版本号或 `traffic_route_mode` 区分。
+- NAS 上的 Prometheus 按固定端口抓，灰度实例的指标不在里面。ai-agent 的灰度实例也不另开管理端口。
+- 两种实例共用一份服务身份。两边恰好同时续期时，磁盘上可能留下不成对的证书与私钥：正在跑的不受影响，下次启动会重新取一份。
+
+不要用 utils 的 `start_service.py --canary` 代替：它只读 `GITHUB_*`，不带服务身份那几个变量，在这台机器上会启动失败。
 
 开、关、换标签的先后次序照 CANARY_SPEC 做，次序反了会有请求落空：
 
 1. 开：先起灰度实例，再把服务加进 `services`，最后加名单或比例。
-2. 关：先清空名单和比例，等灰度消费组没有积压，再从 `services` 去掉，最后停灰度实例。
+2. 关：先清空名单和比例，再从 `services` 去掉，最后停灰度实例。
+
+message 收消息，另外多几步（设灰度消费组的起点，看两个消费组有没有积压），少做一步可能有灰度消息两边都不处理，见 CANARY_SPEC 的「消息」。NAS 上的消息队列不归 utils 那份编排管，看积压、设起点用本机私有工具目录里的脚本。
 
 规则改在私有的环境参数文件里（`GITHUB_CANARY_SERVICES`、`GITHUB_CANARY_USERS`、`GITHUB_CANARY_PERCENT`），再照 utils 的 `ops/nacos/README.md` 渲染、发布。登录名只写在那里和 Nacos，不进仓库。
 

@@ -77,13 +77,15 @@ Jar 的 `Start-Class` 必须匹配声明服务，`Implementation-Version` 必须
 
 制品目录为当前用户持有的 0700，完成的独立副本为 0400；不使用硬链接，不覆盖已有制品，也不自动删除旧制品。已有同名副本须重新验证摘要、owner、权限和普通文件身份后才复用。原 Jar 必须是当前用户持有、非 symlink、非硬链接且不可由组或其它用户写入的普通文件；用户持有的父级 symlink 也会拒绝，操作系统的 root 持有路径别名仍按原受管目录规则处理。复制前后会核对源文件身份、大小和时间戳，复制内容另验摘要和 Manifest；并发漂移或目标竞争均在 JVM 启动前拒绝，不自动重试。失败仅移除本轮仍可确认 inode 的未完成副本；突发进程中止留下的未完成文件必须先人工核对，后续启动不会覆盖它。本机制防止后续构建意外覆写，不宣称抵御同一操作系统账号恶意改动。
 
-业务参数可放在 `--` 后，但覆盖受控日志、管理入口、版本、Spring 配置来源或 OTel 的参数会在 JVM 前拒绝。服务器路径和凭据不从本机复制，按目标环境提供；当前入口限定个人 `github-dev`，不隐式切换公司或其它环境。IDEA 原生运行和 `run-observed.py` 的 `bootRun` 开发入口保持各自生命周期，不使用这份 Jar 副本策略。
+加 `--canary` 起灰度实例（网关没有）：进程环境里的 `APP_ENV` 设成 `prod,canary`，私有配置与日志另放一份，不占正常实例的固定端口，HTTP 端口用 `SERVER_PORT` 换一个，不给会报错。做法与开关顺序见 [灰度](docs/canary-routing.md)。
+
+业务参数放在 `--` 后，`--` 前面写了认不得的选项会报错；覆盖受控日志、管理入口、版本、Spring 配置来源或 OTel 的参数会在 JVM 前拒绝。服务器路径和凭据不从本机复制，按目标环境提供；当前入口限定个人 `github-dev`，不隐式切换公司或其它环境。IDEA 原生运行和 `run-observed.py` 的 `bootRun` 开发入口保持各自生命周期，不使用这份 Jar 副本策略。
 
 ### 运维检查与日志采集
 
 下述工具供已授权运维验收与进程接管使用；日常开发仍直接点 IDEA 原生 Run/Debug。`scripts/manage-observed.py`用于现有进程的受控替换，不要求先发布远端 Git/Maven。它会先配置私有绑定、完成全部 prepare 和 dry-run，再核对个人 checkout classpath、服务主类、业务/管理端口归属，只对明确选中的旧 PID 发 TERM；超时不强杀。任一 preflight 失败保留旧 JVM。新进程必须通过 health、正确令牌 metrics、无/错令牌拒绝，才记为 verified。
 
-Nacos 的地址、命名空间、账号与口令在各服务仓库的 `application-prod.yml` 里都有缺省值，拉下代码就能启动，不需要本机再放一份。要在某台机器上临时改连别处，可以在服务仓库根目录放一个被 Git 忽略的 `config/application-prod.yml`（或 `.yaml`、`.properties`）盖过去；托管启动要求已存在的这些文件由当前用户持有、权限为 `0600` 或 `0400`、已被该服务的 Git 仓库忽略且未跟踪，同目录共存时 Spring 对同名属性优先用 properties。命名空间就是环境名，本入口固定为 `github-dev`，私有 dev.env 里要写明 `GITHUB_NACOS_NAMESPACE=github-dev`。服务器 Jar 仍从其独立私有 env 获得 Nacos 设置。
+Nacos 的地址、命名空间、账号与口令在各服务仓库的 `application-prod.yml` 里都有缺省值，拉下代码就能启动，不需要本机再放一份。要在某台机器上临时改连别处，改私有 dev.env 里的 `GITHUB_NACOS_*`，启动器会交给服务进程，优先于缺省值。服务仓库根目录下被 Git 忽略的 `config/application-prod.yml`（或 `.yaml`、`.properties`）不再用；还留着的 Spring 仍会读，所以托管启动要求它由当前用户持有、权限为 `0600` 或 `0400`、已被该服务的 Git 仓库忽略且未跟踪，同目录共存时 Spring 对同名属性优先用 properties。命名空间就是环境名，本入口固定为 `github-dev`，私有 dev.env 里要写明 `GITHUB_NACOS_NAMESPACE=github-dev`。服务器 Jar 仍从其独立私有 env 获得 Nacos 设置。
 
 ```bash
 python3 scripts/manage-observed.py collector-start --runtime-env /secure/observability.env
