@@ -217,6 +217,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(deploy.SERVER_OVERRIDE, {'services': {'message': {'environment': {
             'LOGGING_FILE_NAME': deploy.ROUTE_LOG, 'LOGGING_STRUCTURED_FORMAT_FILE': 'ecs', 'FLEET_OBSERVABILITY_ENABLED': 'true'}}}})
 
+    def test_the_deployment_is_given_what_it_requires_and_nothing_else(self):
+        """其余参数都用编排的缺省，内存上限也在内：在这里压小，测的就不是要上线的那一组值。"""
+        given = {}
+        with mock.patch.dict(os.environ, clear=True), \
+                mock.patch.object(deploy, 'run', lambda command, env, **options: given.update(env)):
+            deploy.compose(common.Workdir('/work'), 'ps')
+        self.assertEqual({name for name in given if not name.endswith('_CANARY_IMAGE')},
+                         {'FLEET_IMAGE_REGISTRY', 'FLEET_IMAGE_TAG', 'FLEET_SERVICE_ENV_DIR', 'FLEET_IDENTITY_ROOT', 'FLEET_EXTRA_CA_FILE'})
+
     def test_every_canary_gets_its_own_image_setting_and_only_the_gateway_has_none(self):
         """utils 的编排按服务各有一个灰度镜像变量，没给时用一个取不到的占位镜像。"""
         given = {}

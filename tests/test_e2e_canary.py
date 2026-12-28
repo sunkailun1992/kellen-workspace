@@ -235,6 +235,12 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(canary.known_canaries(started), set())
         self.assertEqual(canary.known_canaries(started + switched + refused), {'message', 'user'})
 
+    def test_memory_is_too_tight_only_above_eight_tenths_of_the_limit(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            canary.within_memory({'user': (1228, 1536)})
+            with self.assertRaisesRegex(StepFailed, 'user 1229/1536'):
+                canary.within_memory({'user': (1229, 1536)})
+
     def test_a_wait_that_fails_keeps_the_last_answer_for_the_log(self):
         """只有状态码看不出是谁、为什么不行。正文可能带私有值，只放进 detail，由 guarded 遮过再显示。"""
         class Stuck:
@@ -379,6 +385,12 @@ class DeploymentTests(unittest.TestCase):
         files = ['/sys/fs/cgroup/memory.peak', '/sys/fs/cgroup/memory.max']
         self.assertEqual(commands, [[['exec', '-T', service, 'cat', *files] for service in SERVICES],
                                     [['exec', 'deployment/' + service, '--', 'cat', *files] for service in SERVICES]])
+
+    def test_an_instance_without_a_memory_limit_is_named(self):
+        """这时内核写的是 max，不是数字。"""
+        self.record(canary, 'kubectl', lambda *arguments: mock.Mock(stdout=f'{700 * 2 ** 20}\nmax\n'))
+        with self.assertRaisesRegex(StepFailed, f'^{SERVICES[0]} 没有内存上限'):
+            canary.Cluster(self.work).memory()
 
     def test_the_rules_in_use_come_from_the_console_of_the_normal_message_instance(self):
         """结构化那份日志按白名单只留固定字段，没有正文，要看控制台那份。"""

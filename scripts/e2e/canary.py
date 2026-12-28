@@ -50,7 +50,7 @@ BRIEFLY = 6
 PAST_THE_INSTANCE_LIST = 45
 # utils 的 CanaryAutoConfiguration 启动时与换上新规则时各写一句；写错的一组不会换上，报的是另一句。
 RULES_IN_USE = re.compile(r'灰度规则(?:换上新的一组)?：总开关.*?灰度服务 \[([^\]]*)\]')
-# 内核给每个容器记的：用到过的最多内存，以及上限。
+# 内核给每个容器记的：用到过的最多内存（文件缓存与 /tmp 内存盘也算在内），以及上限。
 MEMORY_FILES = ('/sys/fs/cgroup/memory.peak', '/sys/fs/cgroup/memory.max')
 # 用到过上限的八成以上就算没通过。编译线程会一次性占用一块内存，大小每次不同，同一个服务两次运行能差 100 MiB；
 # 离上限太近时多数运行照样通过，偶尔有一次被内核结束，看起来像别的步骤不稳。
@@ -317,7 +317,13 @@ class Fleet:
 
     def memory(self):
         """每个正常实例用到过的最多内存与上限，MiB。"""
-        return {service: tuple(int(size) // 2 ** 20 for size in self.read(service, *MEMORY_FILES).split()) for service in SERVICES}
+        used = {}
+        for service in SERVICES:
+            peak, limit = self.read(service, *MEMORY_FILES).split()
+            if limit == 'max':
+                raise StepFailed(f'{service} 没有内存上限，应当由部署清单给')
+            used[service] = int(peak) // 2 ** 20, int(limit) // 2 ** 20
+        return used
 
 
 def workloads(services):

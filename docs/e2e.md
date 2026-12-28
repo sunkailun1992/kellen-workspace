@@ -119,7 +119,7 @@
 
 改规则走的是装环境时同样的路：`bootstrap.py env-file` 改环境参数文件，`render_nacos.py` 渲染，`sync_nacos.py` 核对远端之后发布。
 
-七步跑完再看内存。每个正常实例从启动到这时用到过的最多内存（内核记的 `memory.peak`）都列在日志里，用到上限的八成以上算没通过。编译线程会一次性占用一块内存，大小每次不同，同一个服务两次运行能差 100 MiB；离上限太近时多数运行照样通过，偶尔有一次被内核结束，看起来像灰度那几步不稳。
+七步跑完再看内存。每个正常实例从启动到这时用到过的最多内存（内核记的 `memory.peak`，文件缓存与 `/tmp` 内存盘也算在内）都列在日志里，用到上限的八成以上算没通过。编译线程会一次性占用一块内存，大小每次不同，同一个服务两次运行能差 100 MiB；离上限太近时多数运行照样通过，偶尔有一次被内核结束，看起来像灰度那几步不稳。
 
 ## 没通过时看哪里
 
@@ -131,7 +131,7 @@
 
 ## 在自己的机器上照着跑
 
-要一台专门腾出来的 Linux：x86-64，至少 4 核、16 GB 内存，空闲磁盘建议 30 GB 以上；装好 Docker 28 以上（打包镜像要用 `docker image save --platform`）与 Compose、kind、kubectl、helm、Terraform、Ruby、JDK 21、Python 3；当前用户能用 Docker 和免密 `sudo`。macOS 不行：脚本要用 `ip` 命令取主网卡地址，Docker Desktop 的网络也不一样。
+要一台专门腾出来的 Linux：x86-64，至少 4 核、16 GB 内存，空闲磁盘建议 30 GB 以上；内核 5.19 以上并用 cgroup v2，灰度那一步读的 `memory.peak` 从这一版才有，Ubuntu 22.04 原装的 5.15 不行；装好 Docker 28 以上（打包镜像要用 `docker image save --platform`）与 Compose、kind、kubectl、helm、Terraform、Ruby、JDK 21、Python 3；当前用户能用 Docker 和免密 `sudo`。macOS 不行：脚本要用 `ip` 命令取主网卡地址，Docker Desktop 的网络也不一样。
 
 宿主机上这些端口要空着：5432、6379、6443、7091、7100、8080、8200、8443、8848、9848、9876、10911。
 

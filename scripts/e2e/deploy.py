@@ -161,7 +161,7 @@ def operator_token(files):
 
 
 def compose(work, *arguments, **options):
-    """调服务器编排。五个变量加上每个灰度实例各自的镜像，就是 utils/ops/compose/services 对外的全部参数。
+    """调服务器编排。只给五个必填变量，加上每个灰度实例各自的镜像；其余参数都用编排的缺省，内存上限也在内。
 
     灰度实例要带 --profile canary 才会出现；这里只验证分流，所以用的是和正常实例同一个镜像。"""
     override = work.server / 'override.json'
