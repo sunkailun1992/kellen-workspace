@@ -12,8 +12,8 @@ import os
 import sys
 
 from cluster import kubectl, kubectl_json
-from common import (BATCHES, ENVIRONMENT, IMAGE_REGISTRY, IMAGE_TAG, MEMORY_LIMIT_MIB, READY_TIMEOUT_SECONDS, SERVICES, UTILS,
-                    StepFailed, Workdir, environment_values, guarded, image, run, utils_checks, wait_until, write_private)
+from common import (BATCHES, ENVIRONMENT, IMAGE_REGISTRY, IMAGE_TAG, READY_TIMEOUT_SECONDS, SERVICES, UTILS, StepFailed, Workdir,
+                    environment_values, guarded, image, run, utils_checks, wait_until, write_private)
 
 RELEASE = 'fleet'
 CHART = UTILS / 'ops/k8s/fleet'
@@ -29,6 +29,9 @@ ROUTE_LOG = '/tmp/routes.json'
 ROUTE_LOGGING = {'logging.file.name': ROUTE_LOG, 'logging.structured.format.file': 'ecs', 'fleet.observability.enabled': 'true'}
 # chart 里 defaults.javaToolOptions 的缺省值。服务自己写了就整串替换，所以要照抄一遍再往后加。
 CHART_JAVA_OPTIONS = ('-XX:MaxRAMPercentage=50.0', '-XX:+ExitOnOutOfMemoryError', '-Duser.timezone=Asia/Singapore')
+# 叠在服务器编排上的差别只有这一处。环境变量按名字并进编排里原有的。
+SERVER_OVERRIDE = {'services': {'message': {'environment': {name.replace('.', '_').upper(): value
+                                                            for name, value in ROUTE_LOGGING.items()}}}}
 
 
 def start_in_batches(start, pending):
@@ -42,7 +45,9 @@ def start_in_batches(start, pending):
 # ---------- kind ----------
 
 def chart_overrides():
-    """只在这台执行器上才需要的差别：用本地装进去的镜像标签；先不起副本；内存与 CPU 请求压到一台机器放得下；message 另写选路日志。"""
+    """只在这台执行器上才需要的差别：用本地装进去的镜像标签；先不起副本；内存与 CPU 的申请量压到一台机器放得下；message 另写选路日志。
+
+    内存上限不动，测的才是要上线的那一组值；服务器那边也一样。"""
     services = {service: {'image': {'tag': IMAGE_TAG, 'digest': ''}} for service in SERVICES}
     services['message']['javaToolOptions'] = ' '.join(
         (*CHART_JAVA_OPTIONS, *(f'-D{name}={value}' for name, value in ROUTE_LOGGING.items())))
@@ -50,7 +55,7 @@ def chart_overrides():
         'image': {'registry': IMAGE_REGISTRY},
         'defaults': {
             'replicas': 0,
-            'resources': {'requests': {'cpu': '100m', 'memory': '256Mi'}, 'limits': {'memory': f'{MEMORY_LIMIT_MIB}Mi'}},
+            'resources': {'requests': {'cpu': '100m', 'memory': '256Mi'}},
         },
         'services': services,
     }
@@ -155,23 +160,6 @@ def operator_token(files):
     raise StepFailed('OpenBao 的初始化产出里没有管理令牌，现有文件：' + ('、'.join(sorted(files)) or '一个都没有'))
 
 
-def server_override(config):
-    """叠在服务器编排上的差别：每个实例的内存上限，灰度实例也算；正常的 message 另写选路日志。
-
-    上限原来写在哪个键就覆盖哪个键：两个键同时有值而不相等，Compose 会拒绝。环境变量按名字并进编排里原有的。"""
-    missing = [service for service in SERVICES if service not in config.get('services', {})]
-    if missing:
-        raise StepFailed('服务器编排里没有这些服务：' + '、'.join(missing))
-    limit = f'{MEMORY_LIMIT_MIB}m'
-    services = {}
-    for service, settings in config['services'].items():
-        limits = ((settings.get('deploy') or {}).get('resources') or {}).get('limits') or {}
-        services[service] = ({'deploy': {'resources': {'limits': {'memory': limit}}}} if 'memory' in limits
-                             else {'mem_limit': limit})
-    services['message']['environment'] = {name.replace('.', '_').upper(): value for name, value in ROUTE_LOGGING.items()}
-    return {'services': services}
-
-
 def compose(work, *arguments, **options):
     """调服务器编排。五个变量加上每个灰度实例各自的镜像，就是 utils/ops/compose/services 对外的全部参数。
 
@@ -232,8 +220,7 @@ def register_identities(work):
 
 def deploy_server(work):
     register_identities(work)
-    config = json.loads(compose(work, '--profile', 'canary', 'config', '--format', 'json', label='读服务器编排').stdout)
-    write_private(work.server / 'override.json', json.dumps(server_override(config)))
+    write_private(work.server / 'override.json', json.dumps(SERVER_OVERRIDE))
     start_in_batches(lambda batch: compose(work, 'up', '--detach', '--no-deps', *batch, label='启动 ' + '、'.join(batch)),
                      lambda batch: pending_containers(work, batch))
 

@@ -14,7 +14,7 @@
   六  比例调到 100：乙也走灰度，灰度实例不在，所以回 503
   七  规则全部清空：两个人都正常
 
-乙在前五步里一次都不许失败，也不重试。跑完再核对 9 个正常实例还是原来那一批，没有重启也没有被换掉。
+乙在前五步里一次都不许失败，也不重试。跑完再核对 9 个正常实例还是原来那一批，没有重启也没有被换掉，用的内存离上限也还远。
 规则与做法见 utils 的 docs/ai-coding/CANARY_SPEC.md。
 """
 import argparse
@@ -50,6 +50,11 @@ BRIEFLY = 6
 PAST_THE_INSTANCE_LIST = 45
 # utils 的 CanaryAutoConfiguration 启动时与换上新规则时各写一句；写错的一组不会换上，报的是另一句。
 RULES_IN_USE = re.compile(r'灰度规则(?:换上新的一组)?：总开关.*?灰度服务 \[([^\]]*)\]')
+# 内核给每个容器记的：用到过的最多内存，以及上限。
+MEMORY_FILES = ('/sys/fs/cgroup/memory.peak', '/sys/fs/cgroup/memory.max')
+# 用到过上限的八成以上就算没通过。编译线程会一次性占用一块内存，大小每次不同，同一个服务两次运行能差 100 MiB；
+# 离上限太近时多数运行照样通过，偶尔有一次被内核结束，看起来像别的步骤不稳。
+MEMORY_SHARE = 0.8
 
 pause = time.sleep
 
@@ -137,7 +142,7 @@ def unaffected(person, path, label, **options):
 # ---------- 七步 ----------
 
 def rehearse(fleet, listed, other):
-    """跑完七步，再核对 9 个正常实例还是原来那一批：最后还就绪不够，中途重启过、被换掉过也算没通过。"""
+    """跑完七步，再核对 9 个正常实例还是原来那一批，内存也还够：最后还就绪不够，中途重启过、被换掉过也算没通过。"""
     before = fleet.instances()
     play(fleet, listed, other)
     waiting = fleet.pending()
@@ -147,6 +152,16 @@ def rehearse(fleet, listed, other):
     replaced = [service for service in SERVICES if after[service] != before[service]]
     if replaced:
         raise StepFailed('跑灰度期间，这些正常实例被重启或换掉过：' + '、'.join(replaced))
+    within_memory(fleet.memory())
+
+
+def within_memory(used):
+    """每个正常实例用到过的最多内存都列出来；离上限太近就算没通过。"""
+    figures = {service: f'{service} {peak}/{limit}' for service, (peak, limit) in used.items()}
+    print('用到过的最多内存与上限（MiB）：' + '、'.join(figures.values()))
+    tight = [figures[service] for service, (peak, limit) in used.items() if peak > limit * MEMORY_SHARE]
+    if tight:
+        raise StepFailed('离内存上限太近，迟早会被内核结束：' + '、'.join(tight) + ' MiB')
 
 
 def play(fleet, listed, other):
@@ -286,7 +301,7 @@ def letters(work, user_id):
 
 
 class Fleet:
-    """正在跑的 9 个服务，加上可以起停的灰度实例。"""
+    """正在跑的 9 个服务，加上可以起停的灰度实例。怎么起停、怎么读容器里的文件由子类给。"""
 
     def __init__(self, work):
         self.work = work
@@ -296,6 +311,13 @@ class Fleet:
 
     def letters(self, user_id):
         return letters(self.work, user_id)
+
+    def dubbo_lanes(self):
+        return dubbo_lanes(self.read('message', ROUTE_LOG))
+
+    def memory(self):
+        """每个正常实例用到过的最多内存与上限，MiB。"""
+        return {service: tuple(int(size) // 2 ** 20 for size in self.read(service, *MEMORY_FILES).split()) for service in SERVICES}
 
 
 def workloads(services):
@@ -335,8 +357,8 @@ class Server(Fleet):
         snapshot = checks.container_snapshot(checks.container_states(checks.Docker(), SERVICES_PROJECT))
         return {service: snapshot[service] for service in SERVICES}
 
-    def dubbo_lanes(self):
-        return dubbo_lanes(compose(self.work, 'exec', '-T', 'message', 'cat', ROUTE_LOG, label='读 message 的选路记录').stdout)
+    def read(self, service, *files):
+        return compose(self.work, 'exec', '-T', service, 'cat', *files, label=f'读 {service} 容器里的文件').stdout
 
     def canaries_known_to_message(self):
         return known_canaries(compose(self.work, 'logs', '--no-log-prefix', 'message', label='读 message 的日志').stdout)
@@ -385,8 +407,8 @@ class Cluster(Fleet):
         pods = kubectl_json(self.work, 'get', 'pods')['items']
         return {service: sorted(pod['metadata']['uid'] for pod in pods if selects(deployments[service], pod)) for service in SERVICES}
 
-    def dubbo_lanes(self):
-        return dubbo_lanes(kubectl(self.work, 'exec', 'deployment/message', '--', 'cat', ROUTE_LOG).stdout)
+    def read(self, service, *files):
+        return kubectl(self.work, 'exec', f'deployment/{service}', '--', 'cat', *files).stdout
 
     def canaries_known_to_message(self):
         return known_canaries(kubectl(self.work, 'logs', 'deployment/message').stdout)

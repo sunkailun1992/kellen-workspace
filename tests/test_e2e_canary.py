@@ -79,6 +79,10 @@ class Fleet:
     def dubbo_lanes(self):
         return list(self.lanes)
 
+    def memory(self):
+        """每个正常实例用到过的最多内存与上限，MiB。"""
+        return {service: (1300 if service == 'message' and 'nearly-out-of-memory' in self.flaws else 700, 1536) for service in SERVICES}
+
     # ---------- 请求 ----------
 
     def chosen(self, name):
@@ -166,6 +170,8 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(self.fleet.running, set())
         # 三个账号各一封：灰度实例在的时候两封，它从规则里去掉以后再一封。
         self.assertEqual(list(self.fleet.received.values()), [1, 1, 1])
+        # 内存每次都列出来，不只在没通过的时候：余量是一点点变少的。
+        self.assertEqual(output.count(' 700/1536'), len(SERVICES))
 
     def test_the_documented_order_is_followed_when_an_instance_goes_away_for_good(self):
         """先从规则里去掉，再停实例：反过来就会有请求落空。"""
@@ -181,7 +187,8 @@ class ScenarioTests(unittest.TestCase):
                            ('falls-back-after-one-failure', '灰度实例没起来.*又成功了'),
                            ('falls-back-once-the-instance-list-expires', '标记.*又成功了'),
                            ('rules-need-a-restart', '标记|清空名单'), ('percent-is-ignored', '比例'),
-                           ('a-normal-instance-goes-down', '灰度跑完之后.*rag'), ('replaces-a-normal-instance', '跑灰度期间.*rag')):
+                           ('a-normal-instance-goes-down', '灰度跑完之后.*rag'), ('replaces-a-normal-instance', '跑灰度期间.*rag'),
+                           ('nearly-out-of-memory', '离内存上限太近.*：message 1300/1536 MiB$')):
             with self.subTest(flaw=flaw), self.assertRaisesRegex(StepFailed, f'^({step})'):
                 self.play(flaw)
 
@@ -363,6 +370,15 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual([fleet(self.work).dubbo_lanes() for fleet in (canary.Server, canary.Cluster)], [['canary'], ['canary']])
         self.assertEqual(commands, [[['exec', '-T', 'message', 'cat', deploy.ROUTE_LOG]],
                                     [['exec', 'deployment/message', '--', 'cat', deploy.ROUTE_LOG]]])
+
+    def test_the_memory_is_what_the_kernel_counted_for_each_normal_instance(self):
+        counted = mock.Mock(stdout=f'{700 * 2 ** 20 + 4096}\n{1536 * 2 ** 20}\n')
+        commands = [self.record(canary, name, lambda *arguments: counted) for name in ('compose', 'kubectl')]
+        for fleet in (canary.Server, canary.Cluster):
+            self.assertEqual(fleet(self.work).memory(), dict.fromkeys(SERVICES, (700, 1536)))
+        files = ['/sys/fs/cgroup/memory.peak', '/sys/fs/cgroup/memory.max']
+        self.assertEqual(commands, [[['exec', '-T', service, 'cat', *files] for service in SERVICES],
+                                    [['exec', 'deployment/' + service, '--', 'cat', *files] for service in SERVICES]])
 
     def test_the_rules_in_use_come_from_the_console_of_the_normal_message_instance(self):
         """结构化那份日志按白名单只留固定字段，没有正文，要看控制台那份。"""

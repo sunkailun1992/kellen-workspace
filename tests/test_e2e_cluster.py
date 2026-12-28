@@ -130,7 +130,8 @@ class ChartTests(unittest.TestCase):
         overrides = deploy.chart_overrides()
         self.assertEqual(set(overrides), {'image', 'defaults', 'services'})
         self.assertEqual(overrides['defaults']['replicas'], 0)
-        self.assertEqual(overrides['defaults']['resources']['limits'], {'memory': '768Mi'})
+        # 只压申请量。内存上限用 chart 的缺省，测的才是要上线的那一组值。
+        self.assertEqual(overrides['defaults']['resources'], {'requests': {'cpu': '100m', 'memory': '256Mi'}})
         options = overrides['services']['message'].pop('javaToolOptions')
         self.assertEqual(overrides['services'], {service: {'image': {'tag': 'e2e', 'digest': ''}} for service in SERVICES})
         # 整串替换：chart 的三个缺省参数要照抄，漏一个，message 的堆或时区就和别的服务不一样。
@@ -211,21 +212,10 @@ class ServerTests(unittest.TestCase):
         with self.assertRaisesRegex(StepFailed, 'operator/recovery-key'):
             deploy.operator_token({'operator/recovery-key': 'k\n'})
 
-    def test_the_memory_limit_is_overridden_in_the_key_the_file_already_uses(self):
-        config = {'services': {service: {'mem_limit': '1073741824'} for service in (*SERVICES, 'user-canary')}}
-        config['services']['rag'] = {'deploy': {'resources': {'limits': {'memory': '1073741824'}}}}
-        services = deploy.server_override(config)['services']
-        self.assertEqual((services['user'], services['user-canary']), ({'mem_limit': '768m'}, {'mem_limit': '768m'}))
-        self.assertEqual(services['rag'], {'deploy': {'resources': {'limits': {'memory': '768m'}}}})
-        del config['services']['rag']
-        with self.assertRaisesRegex(StepFailed, 'rag'):
-            deploy.server_override(config)
-
-    def test_only_the_normal_message_instance_writes_route_records_to_a_file(self):
-        services = deploy.server_override({'services': {name: {'mem_limit': '1'} for name in (*SERVICES, 'message-canary')}})['services']
-        self.assertEqual([name for name, settings in services.items() if 'environment' in settings], ['message'])
-        self.assertEqual(services['message'], {'mem_limit': '768m', 'environment': {
-            'LOGGING_FILE_NAME': deploy.ROUTE_LOG, 'LOGGING_STRUCTURED_FORMAT_FILE': 'ecs', 'FLEET_OBSERVABILITY_ENABLED': 'true'}})
+    def test_the_deployment_is_used_as_it_is_except_that_the_normal_message_instance_writes_route_records(self):
+        """内存上限也用编排的缺省，测的才是要上线的那一组值。"""
+        self.assertEqual(deploy.SERVER_OVERRIDE, {'services': {'message': {'environment': {
+            'LOGGING_FILE_NAME': deploy.ROUTE_LOG, 'LOGGING_STRUCTURED_FORMAT_FILE': 'ecs', 'FLEET_OBSERVABILITY_ENABLED': 'true'}}}})
 
     def test_every_canary_gets_its_own_image_setting_and_only_the_gateway_has_none(self):
         """utils 的编排按服务各有一个灰度镜像变量，没给时用一个取不到的占位镜像。"""

@@ -20,7 +20,6 @@ ENVIRONMENT = 'github-ci'
 BATCHES = (('user',), ('message', 'rag', 'ai-memory'), ('report', 'mcp', 'ai'), ('ai-agent', 'gateway'))
 SERVICES = tuple(service for batch in BATCHES for service in batch)
 READY_TIMEOUT_SECONDS = 480
-MEMORY_LIMIT_MIB = 768
 
 # 只在这次运行里用的本地镜像名，不推送也不从任何仓库拉。
 IMAGE_REGISTRY = 'localhost/fleet'
