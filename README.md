@@ -122,7 +122,7 @@ python3 scripts/conductor_demo.py plan
 ## 环境要求
 
 - Git、Bash、Python 3.10+（只使用标准库，无需安装Python依赖）。
-- JDK 21；Gradle由根目录的wrapper固定为9.9.1，无需全局安装。
+- JDK 21；Gradle由根目录的wrapper固定为9.9.4，无需全局安装。
 - 首次下载需要访问GitHub和项目使用的远端依赖仓库。
 - Web前端的Node.js/包管理器，按admin-web文档配置。
 
