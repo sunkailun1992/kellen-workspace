@@ -65,6 +65,12 @@ jobs:
           ./scripts/bootstrap.sh --branch="$WORKSPACE_BRANCH"
           echo "utils-commit=$(git -C utils rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      # 依赖先问镜像：Maven Central 对 GitHub 的公用出口限流，光靠重试等不过去。要停用或换掉它，设同名的仓库变量，见脚本开头。
+      - name: Use the Maven Central mirror
+        env:
+          MAVEN_CENTRAL_MIRROR: ${{ vars.MAVEN_CENTRAL_MIRROR }}
+        run: bash utils/ops/ci/use_maven_mirror.sh
+
       - name: Build the jars
         run: python3 scripts/e2e/images.py jars
 
@@ -118,6 +124,12 @@ jobs:
           ./scripts/bootstrap.sh --branch="$WORKSPACE_BRANCH" --only utils
           git -C utils checkout --quiet --detach "$UTILS_COMMIT"
           chmod +x utils/gradlew
+
+      # 依赖先问镜像：Maven Central 对 GitHub 的公用出口限流，光靠重试等不过去。要停用或换掉它，设同名的仓库变量，见脚本开头。
+      - name: Use the Maven Central mirror
+        env:
+          MAVEN_CENTRAL_MIRROR: ${{ vars.MAVEN_CENTRAL_MIRROR }}
+        run: bash utils/ops/ci/use_maven_mirror.sh
 
       # 先建集群再装中间件：配 OpenBao 的 Kubernetes 认证时，要给出集群的地址、CA 与审核令牌。
       - name: Create the cluster
@@ -200,6 +212,12 @@ jobs:
           ./scripts/bootstrap.sh --branch="$WORKSPACE_BRANCH" --only utils
           git -C utils checkout --quiet --detach "$UTILS_COMMIT"
           chmod +x utils/gradlew
+
+      # 依赖先问镜像：Maven Central 对 GitHub 的公用出口限流，光靠重试等不过去。要停用或换掉它，设同名的仓库变量，见脚本开头。
+      - name: Use the Maven Central mirror
+        env:
+          MAVEN_CENTRAL_MIRROR: ${{ vars.MAVEN_CENTRAL_MIRROR }}
+        run: bash utils/ops/ci/use_maven_mirror.sh
 
       - name: Install the middleware and publish the configuration
         timeout-minutes: 30
