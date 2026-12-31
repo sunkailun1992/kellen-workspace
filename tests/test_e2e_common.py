@@ -313,6 +313,19 @@ class WorkflowTests(unittest.TestCase):
                                  {'actions/checkout', 'actions/download-artifact', 'actions/upload-artifact'})
                 self.assertIn(f'scripts/e2e/install.py {name}\n', job)
 
+    def test_each_deployment_is_walked_through_to_the_end(self):
+        """少了哪一步流水线都照样是绿的，而 docs/e2e.md 里写着验过：三个任务各跑哪些脚本、先后怎样，在这里钉住。收集现场的不算。"""
+        walked = {
+            'kind': ['prepare_runner.py', 'cluster.py create', 'environment.py', 'cluster.py preflight', 'cluster.py load-images', 'deploy.py',
+                     'smoke.py kind', 'negative.py', 'canary.py kind'],
+            'server': ['prepare_runner.py', 'images.py load services server', 'install.py server', 'rehearsal_login.py', 'smoke.py server', 'canary.py server'],
+            'rag': ['prepare_runner.py', 'images.py load services server rag', 'install.py rag', 'rehearsal_login.py', 'install.py models', 'rehearsal_use.py'],
+        }
+        for name, scripts in walked.items():
+            with self.subTest(job=name):
+                called = re.findall(r'python3 (?:scripts/e2e|utils/ops/tests)/(\w+\.py(?: [a-z][a-z -]*)?)', self.jobs()[name])
+                self.assertEqual([script.strip() for script in called if not script.startswith('collect.py')], scripts)
+
     def test_each_deployment_loads_the_images_it_needs(self):
         """上传的名字、下载的写法、装进去的包，三处要对得上。"""
         uploaded = re.findall(r'          name: images-(\w+)\n          path: \$\{\{ runner\.temp \}\}/e2e/images/(\w+)\.tar\n', self.jobs()['build'])
