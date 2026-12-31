@@ -131,10 +131,11 @@ class RedactionTests(TemporaryTests):
         self.assertEqual(raised.exception.code, 1)
         return errors.getvalue()
 
-    def test_details_are_redacted_with_the_seed_the_reviewer_token_and_the_identities(self):
+    def test_details_are_redacted_with_everything_private_that_is_kept_outside_the_installation(self):
+        """两个测试用户、审核令牌、管理员改好的口令、模型替身的密钥。安装目录里的那些，utils 自己会算进去。"""
         self.checks.write_text(FAKE_CHECKS, encoding='utf-8')
         self.assertEqual(self.failure_output(), '没有通过：helm 装 chart 失败（退出码 1）\n'
-                                                'value [names:seed.json,canary-seed.json,reviewer.jwt,identity] in output\n')
+                                                'value [names:seed.json,canary-seed.json,reviewer.jwt,password,key] in output\n')
 
     def test_details_are_withheld_when_utils_is_not_there(self):
         output = self.failure_output()
@@ -149,28 +150,23 @@ class RedactionTests(TemporaryTests):
         self.assertNotIn('PRIVATE', output)
 
 
-class EnvironmentTests(unittest.TestCase):
+class AddressTests(unittest.TestCase):
     def test_the_address_is_the_one_this_machine_sends_from(self):
-        self.assertEqual(environment.route_source(
+        self.assertEqual(common.route_source(
             '192.0.2.1 via 198.51.100.1 dev eth0 src 198.51.100.7 uid 1001 \n    cache \n'), '198.51.100.7')
         with self.assertRaises(StepFailed):
-            environment.route_source('unreachable 192.0.2.1\n')
+            common.route_source('unreachable 192.0.2.1\n')
 
-    def arguments(self, host=None):
-        return environment.fresh_arguments('198.51.100.7', common.Workdir('/work'), host)
 
-    def test_every_placeholder_and_the_probe_switch_are_passed_on(self):
-        arguments = self.arguments()
-        given = {arguments[index + 1] for index, name in enumerate(arguments) if name == '--set'}
-        self.assertEqual(given, {f'{name}={value}' for name, value in
-                                 {**environment.PLACEHOLDER_INPUTS, 'GITHUB_FLEET_HTTP_ANONYMOUS_PROBES': 'true'}.items()})
-        self.assertEqual(arguments[:9], ['--env', 'github-ci', '--host-type', 'linux', '--advertise-host', '198.51.100.7',
-                                         '--work-dir', str(common.Workdir('/work').fleet), '--set'])
-
-    def test_the_kubernetes_options_come_together_or_not_at_all(self):
-        self.assertNotIn('--kubernetes-auth', self.arguments())
+class EnvironmentTests(unittest.TestCase):
+    def test_every_placeholder_is_passed_on_and_openbao_is_told_about_the_cluster(self):
         work = common.Workdir('/work')
-        self.assertEqual(self.arguments('https://198.51.100.7:6443')[-9:], [
+        arguments = environment.fresh_arguments('198.51.100.7', work, 'https://198.51.100.7:6443')
+        self.assertEqual(arguments[:9], ['--env', 'github-ci', '--host-type', 'linux', '--advertise-host', '198.51.100.7',
+                                         '--work-dir', str(work.fleet), '--set'])
+        given = {arguments[index + 1] for index, name in enumerate(arguments) if name == '--set'}
+        self.assertEqual(given, {f'{name}={value}' for name, value in environment.PLACEHOLDER_INPUTS.items()})
+        self.assertEqual(arguments[-9:], [
             '--kubernetes-auth', '--kubernetes-host', 'https://198.51.100.7:6443', '--kubernetes-ca-file', str(work.cluster_ca),
             '--token-reviewer-jwt-file', str(work.reviewer_token), '--kubernetes-namespace', 'github-ci'])
 
@@ -186,7 +182,7 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertNotRegex(name, r'_(HOST|PORT|SERVER_ADDR|ISSUER_URI)$|^GITHUB_OPENBAO_URI$')
 
     def test_every_placeholder_is_declared_in_the_document(self):
-        for name in (*environment.PLACEHOLDER_INPUTS, *environment.SWITCHES):
+        for name in environment.PLACEHOLDER_INPUTS:
             with self.subTest(name=name):
                 self.assertIn(f'`{name}`', DOCUMENT)
 
@@ -209,6 +205,53 @@ class ImageTests(TemporaryTests):
         images.prepare_context(jar, agent, context)
         self.assertEqual({str(path.relative_to(context)) for path in context.rglob('*') if path.is_file()},
                          {'application.jar', 'otel/SHA256SUMS'})
+
+    def record(self, name):
+        """记下 images 里这个函数每次收到的命令，不真的跑。"""
+        commands = []
+        patch = mock.patch.object(images, name, lambda command, **options: commands.append([str(part) for part in command]))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return commands
+
+    def test_everything_a_server_needs_is_built_from_the_checkout(self):
+        """安装镜像、管理后台、引擎与 OCR 也从源码构建：从镜像仓库拉的，验的就不是这个分支。"""
+        services = [mock.patch.object(images, name, value) for name, value in (
+            ('SERVICES', ()), ('BUNDLES', {'server': ('fleet-installer', 'admin-web')}), ('UTILS', self.base / 'utils'))]
+        for patch in services:
+            patch.start()
+            self.addCleanup(patch.stop)
+        built, saved, work = self.record('stream'), self.record('run'), common.Workdir(self.base)
+        work.images.mkdir()
+        work.archive('server').touch()   # 打包那条命令是假的，后面要看它多大
+        with contextlib.redirect_stdout(io.StringIO()):
+            images.build(work)
+        contexts = {command[command.index('--tag') + 1]: (command[command.index('--file') + 1], command[-1]) for command in built}
+        root = images.WORKSPACE
+        self.assertEqual(contexts, {
+            'localhost/fleet/fleet-installer:e2e': (str(root / 'utils/ops/installer/Dockerfile'), str(root / 'utils')),
+            'localhost/fleet/admin-web:e2e': (str(root / 'admin-web/Dockerfile'), str(root / 'admin-web')),
+            'localhost/fleet/rag-engine:e2e': (str(root / 'rag/engine/Dockerfile'), str(root / 'rag/engine')),
+            'localhost/fleet/rag-ocr:e2e': (str(root / 'rag/engine/ocr/Dockerfile'), str(root / 'rag/engine/ocr'))})
+        installer = next(command for command in built if 'localhost/fleet/fleet-installer:e2e' in command)
+        self.assertEqual(installer[installer.index('--build-arg') + 1], 'MAVEN_CENTRAL_MIRROR')
+        self.assertEqual([command[-2:] for command in saved], [['localhost/fleet/fleet-installer:e2e', 'localhost/fleet/admin-web:e2e']])
+
+    def test_every_image_is_in_exactly_one_bundle(self):
+        packed = [name for names in images.BUNDLES.values() for name in names]
+        self.assertEqual(sorted(packed), sorted((*common.SERVICES, *images.OTHERS)))
+
+    def test_only_the_bundles_asked_for_are_loaded(self):
+        commands, work = self.record('run'), common.Workdir(self.base)
+        work.images.mkdir()
+        for bundle in images.BUNDLES:
+            work.archive(bundle).touch()
+        with contextlib.redirect_stdout(io.StringIO()):
+            images.load(work, ('server',))
+        self.assertEqual(commands[0], ['docker', 'image', 'load', '--input', str(work.archive('server'))])
+        self.assertEqual([command[-1] for command in commands[1:]], [common.image(name) for name in images.BUNDLES['server']])
+        # 装完就删：几个包加起来有好几个 GB，磁盘还要留给后面。
+        self.assertEqual(sorted(path.name for path in work.images.iterdir()), ['rag.tar', 'services.tar'])
 
 
 class RunnerTests(unittest.TestCase):
@@ -246,9 +289,46 @@ class WorkflowTests(unittest.TestCase):
         self.assertGreater(len(scripts), 0)
         self.assertEqual([script for script in scripts if not (ROOT / script).is_file()], [])
 
-    def test_both_deployments_use_the_utils_commit_the_images_were_built_from(self):
-        self.assertEqual(WORKFLOW.count('UTILS_COMMIT: ${{ needs.build.outputs.utils-commit }}'), 2)
-        self.assertEqual(WORKFLOW.count('git -C utils checkout --quiet --detach "$UTILS_COMMIT"'), 2)
+    @staticmethod
+    def jobs():
+        """任务名对应它那一段正文。"""
+        parts = re.split(r'(?m)^  (\w+):\n(?=    name: )', WORKFLOW.partition('\njobs:\n')[2])
+        return dict(zip(parts[1::2], parts[2::2]))
+
+    def test_every_deployment_uses_the_utils_commit_the_images_were_built_from(self):
+        jobs = self.jobs()
+        self.assertEqual(list(jobs), ['build', 'kind', 'server', 'rag'])
+        for name in ('kind', 'server', 'rag'):
+            with self.subTest(job=name):
+                self.assertIn('    needs: build\n', jobs[name])
+                self.assertIn('UTILS_COMMIT: ${{ needs.build.outputs.utils-commit }}\n', jobs[name])
+                self.assertIn('git -C utils checkout --quiet --detach "$UTILS_COMMIT"\n', jobs[name])
+
+    def test_a_server_is_installed_with_nothing_but_docker(self):
+        """说明里写的是“只装了 Docker 的服务器”：流水线里多装了 Java 或 Terraform，少了哪样就看不出来。"""
+        for name in ('server', 'rag'):
+            with self.subTest(job=name):
+                job = self.jobs()[name]
+                self.assertEqual(set(re.findall(r'uses: (\S+?)@', job)),
+                                 {'actions/checkout', 'actions/download-artifact', 'actions/upload-artifact'})
+                self.assertIn(f'scripts/e2e/install.py {name}\n', job)
+
+    def test_each_deployment_loads_the_images_it_needs(self):
+        """上传的名字、下载的写法、装进去的包，三处要对得上。"""
+        uploaded = re.findall(r'          name: images-(\w+)\n          path: \$\{\{ runner\.temp \}\}/e2e/images/(\w+)\.tar\n', self.jobs()['build'])
+        self.assertEqual(uploaded, [(name, name) for name in images.BUNDLES])
+        for name, pattern, bundles in (('server', 'images-{services,server}', 'services server'), ('rag', 'images-*', 'services server rag')):
+            with self.subTest(job=name):
+                self.assertIn(f'pattern: "{pattern}"\n', self.jobs()[name])
+                self.assertIn(f'scripts/e2e/images.py load {bundles}\n', self.jobs()[name])
+        self.assertIn('          name: images-services\n', self.jobs()['kind'])
+
+    def test_a_job_outlasts_its_steps(self):
+        """整个任务超时算取消，收集日志的几步就不会跑了。"""
+        for name, job in self.jobs().items():
+            whole, *steps = (int(minutes) for minutes in re.findall(r'(?m)^ +timeout-minutes: (\d+)$', job))
+            with self.subTest(job=name):
+                self.assertGreater(whole, sum(steps))
 
     def test_it_needs_no_repository_secrets(self):
         self.assertNotIn('secrets.', WORKFLOW)

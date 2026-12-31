@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""9 个服务的镜像：jars 用根组合构建打出可部署的 jar，build 逐个构建并打成一个包，load 把包装进本机 Docker。
+"""要用的镜像都从这次检出的源码构建，不从镜像仓库拉。
 
-用根组合构建是为了让 utils、rpc-api 取这次检出的源码，而不是制品库里已发布的版本：跨仓库的分支要一起验。
+  jars          用根组合构建打出 9 个可部署的 jar。utils、rpc-api 因此也取这次检出的源码，而不是制品库里已发布的版本：
+                跨仓库的分支要一起验
+  build         逐个构建镜像，按用在哪里打成三个包
+  load 包名…    把点名的几个包装进本机 Docker
 """
 import argparse
 import shutil
@@ -12,6 +15,15 @@ from common import SERVICES, UTILS, WORKSPACE, StepFailed, Workdir, guarded, ima
 
 PLATFORM = 'linux/amd64'
 AGENT_PROJECT = 'ops/observability/agent-extension'
+# 9 个服务之外的镜像：(构建上下文, 上下文里的 Dockerfile, 从同名环境变量取的构建参数)。
+OTHERS = {
+    'fleet-installer': (UTILS, 'ops/installer/Dockerfile', ('MAVEN_CENTRAL_MIRROR',)),
+    'admin-web': (WORKSPACE / 'admin-web', 'Dockerfile', ()),
+    'rag-engine': (WORKSPACE / 'rag/engine', 'Dockerfile', ()),
+    'rag-ocr': (WORKSPACE / 'rag/engine/ocr', 'Dockerfile', ()),
+}
+# 集群只要第一个包；装在一台服务器上的加第二个；连 RAG 一起装的三个都要。
+BUNDLES = {'services': SERVICES, 'server': ('fleet-installer', 'admin-web'), 'rag': ('rag-engine', 'rag-ocr')}
 
 
 def bootable_jar(directory):
@@ -36,38 +48,51 @@ def jars():
     stream(['sh', './gradlew', '--no-daemon', '-p', AGENT_PROJECT, 'runtimeChecksums'], cwd=UTILS, label='准备观测 agent')
 
 
+def build_image(name, context, dockerfile, arguments=()):
+    # 不带来源证明与物料清单：带了就成了多份清单的索引，kind 导入时会去找没有打包进来的那几份。
+    stream(['docker', 'build', '--platform', PLATFORM, '--provenance=false', '--sbom=false',
+            *(part for argument in arguments for part in ('--build-arg', argument)),
+            '--file', dockerfile, '--tag', image(name), context], label=f'构建 {name} 镜像')
+
+
 def build(work):
     agent = UTILS / AGENT_PROJECT / 'build/runtime'
     work.images.mkdir(parents=True, exist_ok=True)
     for service in SERVICES:
         with tempfile.TemporaryDirectory(dir=work.images) as context:
             prepare_context(bootable_jar(WORKSPACE / service / 'build/libs'), agent, Path(context))
-            # 不带来源证明与物料清单：带了就成了多份清单的索引，kind 导入时会去找没有打包进来的那几份。
-            stream(['docker', 'build', '--platform', PLATFORM, '--provenance=false', '--sbom=false',
-                    '--file', UTILS / 'ops/image/Dockerfile', '--tag', image(service), context], label=f'构建 {service} 镜像')
-    run(['docker', 'image', 'save', '--platform', PLATFORM, '--output', work.image_archive, *map(image, SERVICES)],
-        label='打包镜像')
-    print(f'9 个镜像打成一个包：{work.image_archive.stat().st_size // 2 ** 20} MiB')
+            build_image(service, context, UTILS / 'ops/image/Dockerfile')
+    for name, (context, dockerfile, arguments) in OTHERS.items():
+        build_image(name, context, context / dockerfile, arguments)
+    for bundle, names in BUNDLES.items():
+        archive = work.archive(bundle)
+        run(['docker', 'image', 'save', '--platform', PLATFORM, '--output', archive, *map(image, names)], label=f'打包 {bundle}')
+        print(f'{bundle}，{archive.stat().st_size // 2 ** 20} MiB：' + '、'.join(names))
 
 
-def load(work):
-    run(['docker', 'image', 'load', '--input', work.image_archive], label='装入镜像')
-    for service in SERVICES:
-        run(['docker', 'image', 'inspect', image(service)], label=f'核对 {service} 镜像')
-    work.image_archive.unlink()
-    print('9 个镜像都已装进本机 Docker')
+def load(work, bundles):
+    for bundle in bundles:
+        archive = work.archive(bundle)
+        run(['docker', 'image', 'load', '--input', archive], label=f'装入 {bundle}')
+        for name in BUNDLES[bundle]:
+            run(['docker', 'image', 'inspect', image(name)], label=f'核对 {name} 镜像')
+        archive.unlink()
+        print('都已装进本机 Docker：' + '、'.join(BUNDLES[bundle]))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('action', choices=('jars', 'build', 'load'))
-    action = parser.parse_args().action
-    if action == 'jars':
+    actions = parser.add_subparsers(dest='action', required=True)
+    for action in ('jars', 'build'):
+        actions.add_parser(action)
+    actions.add_parser('load').add_argument('bundles', nargs='+', choices=BUNDLES)
+    args = parser.parse_args()
+    if args.action == 'jars':
         jars()
-    elif action == 'build':
+    elif args.action == 'build':
         build(Workdir.current())
     else:
-        load(Workdir.current())
+        load(Workdir.current(), args.bundles)
 
 
 if __name__ == '__main__':

@@ -27,8 +27,8 @@ import time
 from cluster import kubectl, kubectl_json
 from common import (ENVIRONMENT, IMAGE_TAG, READY_TIMEOUT_SECONDS, SERVICES, UTILS, StepFailed, Workdir, guarded,
                     middleware_parameters, run, utils_checks, wait_until, write_private)
-from deploy import (ROUTE_LOG, SERVICES_PROJECT, chart_overrides, compose, deployments_by_service, install_chart, pending_containers,
-                    pending_deployments, selects)
+from deploy import ROUTE_LOG, chart_overrides, deployments_by_service, install_chart, pending_deployments, selects
+from install import MESSAGE_LOG, SERVICES_PROJECT, compose, installer, pending_containers
 from net import request
 from smoke import RESOURCES, SEED_TENANT, UNREAD_COUNT, authenticated_calls, authorized, gateway, plant, psql, user_token
 
@@ -273,16 +273,19 @@ class Caller:
 
 # ---------- 规则与灰度实例 ----------
 
+def rule_settings(services=(), users=(), percent=0):
+    """灰度规则在环境参数文件里的三项，写成命令行参数。每次都给全，不给就会留着上一次的值。"""
+    values = {'SERVICES': ','.join(services), 'USERS': ','.join(users), 'PERCENT': percent}
+    return [part for name, value in values.items() for part in ('--set', f'GITHUB_CANARY_{name}={value}')]
+
+
 def publish(work, services=(), users=(), percent=0):
     """改灰度规则，走的是装环境时同样的路：改环境参数文件，渲染，按上次发布的那份核对远端之后发布，再留下新的一份。"""
     environment = ['--env', ENVIRONMENT]
     rendered, published = (work.fleet / kind / ENVIRONMENT / GROUP for kind in ('rendered', 'published'))
     source = [*environment, '--env-file', work.environment_file, '--group', GROUP]
-    # 三项每次都给全，不给就会留着上一次的值。
-    values = {'SERVICES': ','.join(services), 'USERS': ','.join(users), 'PERCENT': percent}
     run([sys.executable, work.middleware / 'bootstrap.py', 'env-file', *environment, '--out', work.environment_file,
-         *(part for name, value in values.items() for part in ('--set', f'GITHUB_CANARY_{name}={value}'))],
-        cwd=UTILS, label='改环境参数文件里的灰度规则')
+         *rule_settings(services, users, percent)], cwd=UTILS, label='改环境参数文件里的灰度规则')
     run([sys.executable, UTILS / 'ops/scripts/render_nacos.py', *source, '--output', rendered], cwd=UTILS, label='渲染配置')
     run([sys.executable, UTILS / 'ops/scripts/sync_nacos.py', *source, '--directory', rendered, '--publish', '--previous', published],
         cwd=UTILS, label='发布配置')
@@ -301,19 +304,16 @@ def letters(work, user_id):
 
 
 class Fleet:
-    """正在跑的 9 个服务，加上可以起停的灰度实例。怎么起停、怎么读容器里的文件由子类给。"""
+    """正在跑的 9 个服务，加上可以起停的灰度实例。怎么改规则、怎么起停、怎么读容器里的文件由子类给。"""
 
     def __init__(self, work):
         self.work = work
-
-    def rules(self, services=(), users=(), percent=0):
-        publish(self.work, services, users, percent)
 
     def letters(self, user_id):
         return letters(self.work, user_id)
 
     def dubbo_lanes(self):
-        return dubbo_lanes(self.read('message', ROUTE_LOG))
+        return dubbo_lanes(self.read('message', self.route_log))
 
     def memory(self):
         """每个正常实例用到过的最多内存与上限，MiB。"""
@@ -331,11 +331,17 @@ def workloads(services):
 
 
 class Server(Fleet):
-    """服务器编排：用的就是 utils/ops/compose/services/README.md 里写的命令。"""
+    """一条命令装出来的服务器：改规则就重跑那条命令，起停灰度实例用 utils/ops/compose/services/README.md 里写的命令。"""
+
+    route_log = MESSAGE_LOG
 
     def __init__(self, work):
         super().__init__(work)
         self.started = []
+
+    def rules(self, services=(), users=(), percent=0):
+        """9 个正常实例不该因此重启或重建：跑完时要核对它们还是原来那一批，正好也看出这一点。"""
+        run(installer(self.work, *rule_settings(services, users, percent)), label='改灰度规则，重跑安装')
 
     def canary(self, *arguments, label):
         compose(self.work, '--profile', 'canary', *arguments, label=label)
@@ -373,9 +379,14 @@ class Server(Fleet):
 class Cluster(Fleet):
     """kind 集群：灰度实例由 chart 加出来，停和起只改它的副本数。"""
 
+    route_log = ROUTE_LOG
+
     def __init__(self, work):
         super().__init__(work)
         self.installed = set()
+
+    def rules(self, services=(), users=(), percent=0):
+        publish(self.work, services, users, percent)
 
     def install(self, services):
         """现场每个服务已经放大到 1 个副本；helm 会照值文件改回去，所以值文件也写 1。"""

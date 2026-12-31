@@ -12,9 +12,8 @@ import json
 import re
 import subprocess
 
-from common import (ENVIRONMENT, SERVICES, StepFailed, Workdir, guarded, image, middleware_parameters, middleware_project, run,
-                    stream, wait_until, write_private)
-from environment import primary_address
+from common import (ENVIRONMENT, SERVICES, StepFailed, Workdir, guarded, image, middleware_parameters, middleware_project,
+                    primary_address, run, stream, wait_until, write_private)
 
 CLUSTER = 'fleet-e2e'
 NODE = CLUSTER + '-control-plane'
@@ -182,11 +181,12 @@ def preflight(work):
 
 
 def load_images(work):
-    run(['kind', 'load', 'image-archive', work.image_archive, '--name', CLUSTER], label='把镜像装进节点')
+    archive = work.archive('services')
+    run(['kind', 'load', 'image-archive', archive, '--name', CLUSTER], label='把镜像装进节点')
     missing = missing_images(json.loads(run(['docker', 'exec', NODE, 'crictl', 'images', '--output', 'json']).stdout))
     if missing:
         raise StepFailed('装完之后节点里还没有：' + '、'.join(missing))
-    work.image_archive.unlink()
+    archive.unlink()
     print(f'{len(SERVICES)} 个镜像都已装进节点')
 
 

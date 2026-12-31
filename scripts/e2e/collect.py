@@ -8,7 +8,8 @@ import argparse
 from cluster import kubectl
 from common import (ENVIRONMENT, StepFailed, Workdir, guarded, middleware_parameters, middleware_project, redactor,
                     utils_checks)
-from deploy import ROUTE_LOG, SERVICES_PROJECT
+from deploy import ROUTE_LOG
+from install import MESSAGE_LOG, SERVICES_PROJECT, TARGETS
 
 TAIL = 2000
 # 文件名：命名空间（空表示整个集群）与 kubectl 参数。
@@ -44,7 +45,7 @@ def collect_cluster(work, output, clean, write):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('target', choices=('kind', 'server'))
+    parser.add_argument('target', choices=('kind', *TARGETS))
     target = parser.parse_args().target
     work = Workdir.current()
     checks = utils_checks()
@@ -58,10 +59,15 @@ def main():
     written = checks.collect(checks.Layout(work.fleet, ENVIRONMENT), work.diagnostics / 'middleware', docker,
                              middleware_project(parameters), TAIL, extra=work.private_files)
     services = work.diagnostics / 'services'
-    if target == 'server':
-        written += checks.collect_containers(services, masked, docker, SERVICES_PROJECT, TAIL, file_logs={'message': ROUTE_LOG})
-    else:
+    if target == 'kind':
         written += collect_cluster(work, services, masked.clean, checks.write_collected)
+    else:
+        # 灰度那一步看的选路记录只在这份文件里；没开监控的那个任务没有它。
+        only_in_a_file = {'message': MESSAGE_LOG} if 'monitoring' in TARGETS[target][0] else {}
+        written += checks.collect_containers(services, masked, docker, SERVICES_PROJECT, TAIL, file_logs=only_in_a_file)
+    if work.stand_in_log.is_file():
+        written.append(checks.write_collected(work.diagnostics, 'stand-in.log',
+                                              masked.clean(work.stand_in_log.read_text(encoding='utf-8', errors='replace'))))
     print(f'已收集 {len(written)} 个文件，私有值都已遮掉')
 
 

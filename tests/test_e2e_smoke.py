@@ -1,4 +1,4 @@
-"""端到端冒烟第二、三层的纯逻辑：网关地址怎么定、种子长什么样、什么算成功、什么时候该等。对端是本地 HTTP 服务。"""
+"""端到端冒烟第二到第四层的纯逻辑：网关地址怎么定、种子长什么样、什么算成功、什么时候该等、留下的记录齐不齐。对端是本地 HTTP 服务。"""
 import base64
 import contextlib
 import functools
@@ -281,11 +281,14 @@ class SettledTests(unittest.TestCase):
 
 class CallTests(PeerTests):
     def call(self, **changed):
-        answers = {'resources': answered(200, {'success': True, 'data': {'permissions': ['user:auth:resources']}}),
-                   'unread': answered(200, {'success': True, 'data': '0'}), **changed}
+        answers = {'resources': answered(200, {'success': True, 'data': {'permissions': ['user:auth:resources']}, 'traceId': 'a' * 32}),
+                   'unread': answered(200, {'success': True, 'data': '0', 'traceId': 'b' * 32}), **changed}
         paths = {smoke.RESOURCES: 'resources', '/message' + smoke.UNREAD_COUNT: 'unread'}
         self.gateway = self.peer(lambda seen: answers[paths[seen['path']]])
-        smoke.authenticated_calls(self.gateway.base, 'user-token')
+        return smoke.authenticated_calls(self.gateway.base, 'user-token')
+
+    def test_the_trace_of_the_call_that_goes_through_three_services_is_handed_on(self):
+        self.assertEqual(self.call(), 'b' * 32)
 
     def test_both_interfaces_are_called_as_an_api_client_with_the_token(self):
         self.call()
@@ -313,6 +316,43 @@ class CallTests(PeerTests):
             self.assertTrue(smoke.is_count(value), value)
         for value in (True, -1, 1.5, '', '-1', 'x', None):
             self.assertFalse(smoke.is_count(value), value)
+
+
+class RecordTests(unittest.TestCase):
+    """第四层：页面上报错时人看得到的就是响应里的那个链路号，拿着它要在两个地方都找得到经过的每个服务。"""
+
+    TRACE = 'c' * 32
+
+    def recorded(self, trace, traced, logged):
+        """traced 与 logged 是一次次查到的服务名；返回等了几次。"""
+        self.queries, waits = [], []
+
+        def count_logs(layout, parameters, query):
+            self.queries.append(query)
+            return int(any(f'"{service}"' in query for service in logged[min(len(waits), len(logged) - 1)]))
+
+        checks = mock.Mock(Layout=lambda work, environment: (work, environment), count_logs=count_logs,
+                           traced_services=lambda layout, parameters, trace: set(traced[min(len(waits), len(traced) - 1)]))
+        ticks = iter(range(0, 10000, 60))
+        with mock.patch.object(smoke, 'utils_checks', lambda: checks), mock.patch.object(smoke, 'middleware_parameters', lambda work: {}), \
+                mock.patch.object(smoke, 'wait_until', functools.partial(wait_until, clock=lambda: next(ticks), sleep=waits.append)):
+            smoke.recorded(Workdir('/work'), trace)
+        return len(waits)
+
+    def test_it_waits_until_every_service_is_found_in_both_places(self):
+        """刚报上去的要过一会儿才查得到。"""
+        everyone = ('gateway', 'message', 'user')
+        self.assertEqual(self.recorded(self.TRACE, [('gateway',), everyone], [(), ('gateway', 'user'), everyone]), 2)
+        self.assertEqual(self.queries[-3:], [f'trace_id:"{self.TRACE}" AND Resource.service.name:"{service}"' for service in everyone])
+
+    def test_the_service_that_left_nothing_is_named(self):
+        with self.assertRaisesRegex(StepFailed, '第四层.*还差 user 的链路、message 的日志$'):
+            self.recorded(self.TRACE, [('gateway', 'message')], [('gateway', 'user')])
+
+    def test_an_answer_without_a_trace_is_not_waited_for(self):
+        for trace in (None, '', 'not-a-trace', 'D' * 32):
+            with self.subTest(trace=trace), self.assertRaisesRegex(StepFailed, '没有链路号'):
+                self.recorded(trace, [()], [()])
 
 
 if __name__ == '__main__':

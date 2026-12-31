@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / 'scripts' / 'e2e'))
 import canary
 import common
 import deploy
+import install
 from common import SERVICES, StepFailed, Workdir, wait_until
 from net import Reply
 
@@ -262,6 +263,8 @@ class OutcomeTests(unittest.TestCase):
 
 
 class PublishTests(unittest.TestCase):
+    """集群那边改规则：装的时候直接跑的 utils 脚本，改的时候也是。"""
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -321,6 +324,25 @@ class DeploymentTests(unittest.TestCase):
         self.addCleanup(patch.stop)
         return calls
 
+    def test_the_rules_of_a_server_are_changed_by_running_the_installation_again(self):
+        """和说明里写的一样：重跑只带要改的那几项。三项每次都给全，不给就会留着上一次的值。"""
+        commands = []
+        with mock.patch.object(canary, 'run', lambda command, **options: commands.append(command)), \
+                mock.patch.object(canary, 'publish', lambda *arguments: self.fail('服务器上没有 Java，发布不了')):
+            canary.Server(self.work).rules(('message', 'user'), ('E2E-1',), 5)
+            canary.Server(self.work).rules()
+        self.assertEqual(commands, [
+            install.installer(self.work, '--set', 'GITHUB_CANARY_SERVICES=message,user', '--set', 'GITHUB_CANARY_USERS=E2E-1',
+                              '--set', 'GITHUB_CANARY_PERCENT=5'),
+            install.installer(self.work, '--set', 'GITHUB_CANARY_SERVICES=', '--set', 'GITHUB_CANARY_USERS=',
+                              '--set', 'GITHUB_CANARY_PERCENT=0')])
+
+    def test_the_rules_of_a_cluster_are_published_from_the_checkout(self):
+        published = []
+        with mock.patch.object(canary, 'publish', lambda work, *rules: published.append(rules)):
+            canary.Cluster(self.work).rules(('user',), percent=100)
+        self.assertEqual(published, [(('user',), (), 100)])
+
     def test_the_server_uses_the_commands_from_the_deployment_guide(self):
         compose = self.record(canary, 'compose')
         self.record(canary, 'pending_containers', lambda services: '')
@@ -374,7 +396,7 @@ class DeploymentTests(unittest.TestCase):
         log = mock.Mock(stdout=route_record('dubbo_consumer', 'canary', 'selected'))
         commands = [self.record(canary, name, lambda *arguments: log) for name in ('compose', 'kubectl')]
         self.assertEqual([fleet(self.work).dubbo_lanes() for fleet in (canary.Server, canary.Cluster)], [['canary'], ['canary']])
-        self.assertEqual(commands, [[['exec', '-T', 'message', 'cat', deploy.ROUTE_LOG]],
+        self.assertEqual(commands, [[['exec', '-T', 'message', 'cat', install.MESSAGE_LOG]],
                                     [['exec', 'deployment/message', '--', 'cat', deploy.ROUTE_LOG]]])
 
     def test_the_memory_is_what_the_kernel_counted_for_each_normal_instance(self):

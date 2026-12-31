@@ -5,6 +5,7 @@
   第二层  不带令牌经网关调受保护接口，回 401
   第三层  建一个临时客户端和一个测试用户，换到受众为 github-api 的令牌，经网关调成功两个接口：
           user 的“当前用户的资源”，和 message 的“当前用户未读数”（message 要再经 RPC 向 user 取用户上下文）
+  第四层  只在服务器上，那里开着监控：拿最后那个响应里的链路号，在 Jaeger 与日志库里都找得到网关、message 与 user
 
 第三层的种子每次随机生成，先写进工作目录的 seed.json（0600）再使用，收集日志时一起遮掉。做法与出处见 docs/e2e.md。
 """
@@ -17,8 +18,9 @@ import shlex
 
 from cluster import PortForward, kubectl_json
 from common import (ENVIRONMENT, SERVICES, StepFailed, Workdir, environment_values, guarded, middleware_parameters,
-                    middleware_project, run, wait_until, write_private)
-from deploy import compose, pending_containers, pending_deployments
+                    middleware_project, run, utils_checks, wait_until, write_private)
+from deploy import pending_deployments
+from install import compose, pending_containers
 from net import claims, request, trust
 
 GATEWAY_PORT = 7100
@@ -33,6 +35,10 @@ SEED_PERMISSION = 'user:auth:resources'
 API_CLIENT = {'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
 # 刚就绪时网关的实例缓存与服务发现可能还没跟上，这几个状态等一等再发；别的状态都算定论。
 TRANSIENT = {502, 503, 504}
+# 取未读数那一次请求经过的服务。
+PASSED_THROUGH = ('gateway', 'message', 'user')
+# 链路与日志都是攒一批再报，日志库还要过几秒才查得到刚写进去的。
+RECORDED_SECONDS = 180
 
 
 # ---------- 网关在哪 ----------
@@ -232,15 +238,34 @@ def is_count(value):
 
 
 def authenticated_calls(base, token):
+    """两个接口都要调成功；返回后一个响应里的链路号，它那一次请求经过三个服务。"""
     label = '经网关取当前用户的资源'
     data = successful_data(settled(lambda: request('GET', base + RESOURCES, headers=authorized(token)), label), label)
     if not isinstance(data, dict) or SEED_PERMISSION not in (data.get('permissions') or []):
         raise StepFailed(f'{label}：响应里没有种子角色的权限 {SEED_PERMISSION}')
     label = '经网关取当前用户的未读数'
-    data = successful_data(settled(lambda: request('GET', f'{base}/message{UNREAD_COUNT}', headers=authorized(token)),
-                                   label), label)
-    if not is_count(data):
+    reply = settled(lambda: request('GET', f'{base}/message{UNREAD_COUNT}', headers=authorized(token)), label)
+    if not is_count(successful_data(reply, label)):
         raise StepFailed(f'{label}：响应里的 data 不是一个数')
+    return reply.json().get('traceId')
+
+
+# ---------- 留下的记录 ----------
+
+def missing_records(work, trace):
+    """一次请求经过的每个服务，链路与日志都要有；返回还缺哪几样，齐了返回空串。"""
+    checks, parameters = utils_checks(), middleware_parameters(work)
+    layout = checks.Layout(work.fleet, ENVIRONMENT)
+    traced = checks.traced_services(layout, parameters, trace)
+    return '、'.join((*(f'{service} 的链路' for service in PASSED_THROUGH if service not in traced),
+                     *(f'{service} 的日志' for service in PASSED_THROUGH if not checks.count_logs(
+                         layout, parameters, f'trace_id:"{trace}" AND Resource.service.name:"{service}"'))))
+
+
+def recorded(work, trace):
+    if not re.fullmatch(r'[0-9a-f]{32}', trace or ''):
+        raise StepFailed('第四层：响应里没有链路号')
+    wait_until(lambda: missing_records(work, trace), '第四层：按响应里的链路号找那一次请求的记录', RECORDED_SECONDS)
 
 
 def main():
@@ -258,8 +283,11 @@ def main():
             raise StepFailed(f'第二层：不带令牌经网关调受保护接口应回 401，实际 {status}')
         print('第二层通过：不带令牌经网关调受保护接口回 401')
         plant(work)
-        authenticated_calls(base, user_token(work))
+        trace = authenticated_calls(base, user_token(work))
         print('第三层通过：带令牌经网关调成功 user 与 message 各一个接口')
+    if target == 'server':
+        recorded(work, trace)
+        print(f'第四层通过：拿响应里的链路号，在 Jaeger 与日志库里都找得到 {"、".join(PASSED_THROUGH)}')
 
 
 if __name__ == '__main__':

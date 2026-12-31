@@ -1,26 +1,17 @@
 #!/usr/bin/env python3
-"""把 9 个服务装起来，分批等到全部就绪。
-
-  kind     先写 Secret，再用 helm 装 utils 的 chart；先 0 副本，按批放大
-  server   给每个服务登记 AppRole 身份，再用 utils 的服务器编排按批启动
+"""把 9 个服务装进 kind 集群，分批等到全部就绪：先写 Secret，再用 helm 装 utils 的 chart；先 0 副本，按批放大。装在一台服务器上的走
+安装镜像，见 install.py。
 
 已经确定起不来的（容器退出过、镜像取不到、Pod 建不出来）立刻报是哪个服务、什么原因，不等到超时。
 """
-import argparse
 import json
-import os
-import sys
 
 from cluster import kubectl, kubectl_json
 from common import (BATCHES, ENVIRONMENT, IMAGE_REGISTRY, IMAGE_TAG, READY_TIMEOUT_SECONDS, SERVICES, UTILS, StepFailed, Workdir,
-                    environment_values, guarded, image, run, utils_checks, wait_until, write_private)
+                    guarded, run, wait_until, write_private)
 
 RELEASE = 'fleet'
 CHART = UTILS / 'ops/k8s/fleet'
-SERVICES_PROJECT = 'fleet-services'
-SERVICES_COMPOSE = UTILS / 'ops/compose/services/compose.yaml'
-# 镜像里固定的运行用户；fleet-identity 要求身份目录恰好属于它。
-SERVICE_USER = '10001:10001'
 # 出现这些原因就不会自己好了。
 FATAL_REASONS = {'CrashLoopBackOff', 'CreateContainerConfigError', 'CreateContainerError', 'ErrImageNeverPull', 'ErrImagePull',
                  'ImagePullBackOff', 'InvalidImageName', 'RunContainerError'}
@@ -29,9 +20,6 @@ ROUTE_LOG = '/tmp/routes.json'
 ROUTE_LOGGING = {'logging.file.name': ROUTE_LOG, 'logging.structured.format.file': 'ecs', 'fleet.observability.enabled': 'true'}
 # chart 里 defaults.javaToolOptions 的缺省值。服务自己写了就整串替换，所以要照抄一遍再往后加。
 CHART_JAVA_OPTIONS = ('-XX:MaxRAMPercentage=50.0', '-XX:+ExitOnOutOfMemoryError', '-Duser.timezone=Asia/Singapore')
-# 叠在服务器编排上的差别只有这一处。环境变量按名字并进编排里原有的。
-SERVER_OVERRIDE = {'services': {'message': {'environment': {name.replace('.', '_').upper(): value
-                                                            for name, value in ROUTE_LOGGING.items()}}}}
 
 
 def start_in_batches(start, pending):
@@ -41,8 +29,6 @@ def start_in_batches(start, pending):
         wait_until(lambda: pending(batch), '、'.join(batch), READY_TIMEOUT_SECONDS)
         print('已就绪：' + '、'.join(batch))
 
-
-# ---------- kind ----------
 
 def chart_overrides():
     """只在这台执行器上才需要的差别：用本地装进去的镜像标签；先不起副本；内存与 CPU 的申请量压到一台机器放得下；message 另写选路日志。
@@ -130,7 +116,8 @@ def install_chart(work, overrides):
          '--values', work.service_env / 'k8s/values.yaml', '--values', file], label='helm 装 chart')
 
 
-def deploy_kind(work):
+def main():
+    work = Workdir.current()
     # 服务端应用：不会把 Secret 的内容再抄一份进 last-applied 注解。
     kubectl(work, 'apply', '--server-side', f'--filename={work.service_env / "k8s/secrets.yaml"}', label='写入 Secret')
     install_chart(work, chart_overrides())
@@ -141,94 +128,6 @@ def deploy_kind(work):
     start_in_batches(
         lambda batch: kubectl(work, 'scale', 'deployment', *(names[service] for service in batch), '--replicas=1'),
         lambda batch: pending_deployments(work, batch))
-
-
-# ---------- server ----------
-
-def operator_token(files):
-    """OpenBao 初始化产出里的管理令牌：JSON 里的 root_token，或者名字里有 root 与 token 的单值文件。"""
-    for text in files.values():
-        try:
-            document = json.loads(text)
-        except ValueError:
-            continue
-        if isinstance(document, dict) and document.get('root_token'):
-            return document['root_token']
-    for name, text in files.items():
-        if 'root' in name.lower() and 'token' in name.lower() and len(text.split()) == 1:
-            return text.strip()
-    raise StepFailed('OpenBao 的初始化产出里没有管理令牌，现有文件：' + ('、'.join(sorted(files)) or '一个都没有'))
-
-
-def compose(work, *arguments, **options):
-    """调服务器编排。只给五个必填变量，加上每个灰度实例各自的镜像；其余参数都用编排的缺省，内存上限也在内。
-
-    灰度实例要带 --profile canary 才会出现；这里只验证分流，所以用的是和正常实例同一个镜像。"""
-    override = work.server / 'override.json'
-    files = ['--file', SERVICES_COMPOSE, *(['--file', override] if override.exists() else [])]
-    environment = {**os.environ, 'FLEET_IMAGE_REGISTRY': IMAGE_REGISTRY, 'FLEET_IMAGE_TAG': IMAGE_TAG,
-                   'FLEET_SERVICE_ENV_DIR': str(work.service_env / 'compose'), 'FLEET_IDENTITY_ROOT': str(work.identity),
-                   'FLEET_EXTRA_CA_FILE': str(work.public / 'bootstrap-ca.pem'),
-                   **{f'FLEET_{service.upper().replace("-", "_")}_CANARY_IMAGE': image(service)
-                      for service in SERVICES if service != 'gateway'}}
-    return run(['docker', 'compose', '--project-name', SERVICES_PROJECT, *files, *arguments], env=environment, **options)
-
-
-def container_problem(state):
-    """容器已经起不来的原因；还在正常启动就返回空。state 是 utils 的 container_state 给的那几项。"""
-    if state is None:
-        return '没有这个容器'
-    if state['oomKilled']:
-        return '内存超过上限被结束'
-    if state['restarts']:
-        return f'重启过 {state["restarts"]} 次'
-    if state['status'] not in ('created', 'running'):
-        return f'容器已是 {state["status"]}，退出码 {state["exitCode"]}'
-    if state['status'] == 'running' and not state['health']:
-        return '编排里没有健康检查，判断不了是不是就绪'
-    return None
-
-
-def pending_containers(work, services):
-    """还没健康的服务，都健康了返回空串；确定起不来的抛错。"""
-    checks = utils_checks()
-    states = {state['service']: state for state in checks.container_states(checks.Docker(), SERVICES_PROJECT)}
-    waiting = []
-    for service in services:
-        problem = container_problem(states.get(service))
-        if problem:
-            raise StepFailed(f'{service} 起不来：{problem}')
-        if states[service]['health'] != 'healthy':
-            waiting.append(f'{service}（{states[service]["health"]}）')
-    return '、'.join(waiting)
-
-
-def register_identities(work):
-    """用 OpenBao 的管理令牌给 9 个服务各领一份 AppRole 凭据；令牌只在这一步落盘，用完就删。"""
-    token = work.server / 'openbao-token'
-    write_private(token, operator_token(utils_checks().read_private_tree(work.operator)))
-    try:
-        # 身份目录要改成镜像里的运行用户所有，所以用 root 跑。
-        run(['sudo', '-n', sys.executable, UTILS / 'ops/openbao/enroll_service.py', '--trust-domain', ENVIRONMENT,
-             *(part for service in SERVICES for part in ('--service', service)),
-             '--identity-root', work.identity, '--addr', environment_values(work)['GITHUB_OPENBAO_URI'],
-             '--ca-file', work.public / 'trust-bundle.pem', '--token-file', token, '--owner', SERVICE_USER],
-            label='登记服务身份')
-    finally:
-        token.unlink()
-
-
-def deploy_server(work):
-    register_identities(work)
-    write_private(work.server / 'override.json', json.dumps(SERVER_OVERRIDE))
-    start_in_batches(lambda batch: compose(work, 'up', '--detach', '--no-deps', *batch, label='启动 ' + '、'.join(batch)),
-                     lambda batch: pending_containers(work, batch))
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('target', choices=('kind', 'server'))
-    {'kind': deploy_kind, 'server': deploy_server}[parser.parse_args().target](Workdir.current())
 
 
 if __name__ == '__main__':

@@ -19,6 +19,7 @@ import cluster
 import collect
 import common
 import deploy
+import install
 import negative
 from common import BATCHES, SERVICES, StepFailed, image, wait_until
 
@@ -72,6 +73,23 @@ class ManifestTests(unittest.TestCase):
         listing = {'images': [{'repoTags': [image(service)]} for service in SERVICES if service != 'rag'] + [{'repoTags': None}]}
         self.assertEqual(cluster.missing_images(listing), ['localhost/fleet/rag:e2e'])
         self.assertEqual(len(cluster.missing_images({'images': None})), len(SERVICES))
+
+    def test_the_bundle_of_the_services_is_loaded_and_then_removed(self):
+        """集群只要 9 个服务的那一个包。"""
+        listing = json.dumps({'images': [{'repoTags': [image(service)]} for service in SERVICES]})
+        commands = []
+
+        def run(command, **options):
+            commands.append([str(part) for part in command])
+            return subprocess.CompletedProcess(command, 0, listing, '')
+
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(cluster, 'run', run), contextlib.redirect_stdout(io.StringIO()):
+            work = common.Workdir(root)
+            work.images.mkdir()
+            work.archive('services').touch()
+            cluster.load_images(work)
+            self.assertEqual(commands[0], ['kind', 'load', 'image-archive', str(work.archive('services')), '--name', 'fleet-e2e'])
+            self.assertFalse(work.archive('services').exists())
 
     def test_the_forwarded_port_is_read_from_the_ipv4_line(self):
         self.assertIsNone(cluster.forwarded_port('error: lost connection'))
@@ -192,6 +210,19 @@ class ChartTests(unittest.TestCase):
         with self.assertRaisesRegex(StepFailed, 'mcp 起不来：.*restricted'):
             self.pending(deployments, [], ('mcp',))
 
+    def test_everything_is_installed_with_no_replica_and_then_scaled_up_batch_by_batch(self):
+        calls, listing = [], {'items': [deployment(service, name='fleet-' + service) for service in SERVICES]}
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, FLEET_E2E_ROOT=root), \
+                mock.patch.object(deploy, 'kubectl', lambda work, *arguments, **options: calls.append(arguments)), \
+                mock.patch.object(deploy, 'kubectl_json', lambda work, *arguments: listing), \
+                mock.patch.object(deploy, 'install_chart', lambda work, overrides: calls.append(('chart', overrides['defaults']['replicas']))), \
+                mock.patch.object(deploy, 'pending_deployments', lambda work, services: ''), contextlib.redirect_stdout(io.StringIO()):
+            deploy.main()
+        self.assertEqual([call[0] for call in calls], ['apply', 'chart', 'scale', *('scale' for _ in BATCHES)])
+        self.assertEqual((calls[1], calls[2][-1]), (('chart', 0), '--replicas=0'))
+        self.assertEqual([call[2:] for call in calls[3:]],
+                         [(*('fleet-' + service for service in batch), '--replicas=1') for batch in BATCHES])
+
     def test_the_next_batch_starts_only_after_the_previous_one_is_ready(self):
         events, answers = [], {batch: ['还没好', ''] for batch in BATCHES}
 
@@ -203,47 +234,6 @@ class ChartTests(unittest.TestCase):
                 mock.patch.object(deploy, 'wait_until', functools.partial(wait_until, sleep=lambda seconds: None)):
             deploy.start_in_batches(lambda batch: events.append(('起', batch)), pending)
         self.assertEqual(events, [event for batch in BATCHES for event in (('起', batch), ('问', batch), ('问', batch))])
-
-
-class ServerTests(unittest.TestCase):
-    def test_the_operator_token_is_found_in_json_or_in_a_file_named_after_it(self):
-        self.assertEqual(deploy.operator_token({'operator/init.json': json.dumps({'recovery_keys': ['k'], 'root_token': 's.a'})}), 's.a')
-        self.assertEqual(deploy.operator_token({'operator/recovery-key': 'k\n', 'operator/root-token': 's.b\n'}), 's.b')
-        with self.assertRaisesRegex(StepFailed, 'operator/recovery-key'):
-            deploy.operator_token({'operator/recovery-key': 'k\n'})
-
-    def test_the_deployment_is_used_as_it_is_except_that_the_normal_message_instance_writes_route_records(self):
-        """内存上限也用编排的缺省，测的才是要上线的那一组值。"""
-        self.assertEqual(deploy.SERVER_OVERRIDE, {'services': {'message': {'environment': {
-            'LOGGING_FILE_NAME': deploy.ROUTE_LOG, 'LOGGING_STRUCTURED_FORMAT_FILE': 'ecs', 'FLEET_OBSERVABILITY_ENABLED': 'true'}}}})
-
-    def test_the_deployment_is_given_what_it_requires_and_nothing_else(self):
-        """其余参数都用编排的缺省，内存上限也在内：在这里压小，测的就不是要上线的那一组值。"""
-        given = {}
-        with mock.patch.dict(os.environ, clear=True), \
-                mock.patch.object(deploy, 'run', lambda command, env, **options: given.update(env)):
-            deploy.compose(common.Workdir('/work'), 'ps')
-        self.assertEqual({name for name in given if not name.endswith('_CANARY_IMAGE')},
-                         {'FLEET_IMAGE_REGISTRY', 'FLEET_IMAGE_TAG', 'FLEET_SERVICE_ENV_DIR', 'FLEET_IDENTITY_ROOT', 'FLEET_EXTRA_CA_FILE'})
-
-    def test_every_canary_gets_its_own_image_setting_and_only_the_gateway_has_none(self):
-        """utils 的编排按服务各有一个灰度镜像变量，没给时用一个取不到的占位镜像。"""
-        given = {}
-        with mock.patch.object(deploy, 'run', lambda command, env, **options: given.update(env)):
-            deploy.compose(common.Workdir('/work'), 'ps')
-        self.assertEqual({name: value for name, value in given.items() if name.endswith('_CANARY_IMAGE')},
-                         {f'FLEET_{service.upper().replace("-", "_")}_CANARY_IMAGE': image(service)
-                          for service in SERVICES if service != 'gateway'})
-
-    def test_what_counts_as_a_container_that_will_not_start(self):
-        fine = {'oomKilled': False, 'restarts': 0, 'status': 'running', 'health': 'starting', 'exitCode': 0}
-        self.assertIsNone(deploy.container_problem(fine))
-        self.assertIsNone(deploy.container_problem({**fine, 'status': 'created', 'health': ''}))
-        for change, expected in (({'restarts': 2}, '重启过 2 次'), ({'oomKilled': True}, '内存'),
-                                 ({'status': 'exited', 'exitCode': 1}, '退出码 1'), ({'health': ''}, '没有健康检查')):
-            with self.subTest(change=change):
-                self.assertIn(expected, deploy.container_problem({**fine, **change}))
-        self.assertIn('没有这个容器', deploy.container_problem(None))
 
 
 class NegativeCaseTests(unittest.TestCase):
@@ -292,16 +282,29 @@ class CollectTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertFalse(re.search(r'\bsecrets?\b', ' '.join(map(str, arguments))))
 
+    def collected(self, target, stand_in=''):
+        """收集一次，返回 (要了容器里的哪些文件日志, 另外写下的文件)。"""
+        checks = mock.Mock(**{'collect.return_value': [], 'collect_containers.return_value': []})
+        masked = mock.Mock(clean=lambda text: text.replace('PRIVATE', '<已遮>'))
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, FLEET_E2E_ROOT=root), \
+                mock.patch.object(sys, 'argv', ['collect.py', target]), mock.patch.object(collect, 'utils_checks', lambda: checks), \
+                mock.patch.object(collect, 'redactor', lambda work: masked), contextlib.redirect_stdout(io.StringIO()):
+            work = common.Workdir(root)
+            if stand_in:
+                work.stand_in_log.parent.mkdir()
+                work.stand_in_log.write_text(stand_in)
+            collect.main()
+        return checks.collect_containers.call_args.kwargs['file_logs'], [call.args[1:] for call in checks.write_collected.call_args_list]
+
     def test_the_route_records_of_message_are_kept_on_both_sides(self):
         """灰度那一步没通过时要看它，而它只在容器的文件里，跟着执行器一起没了。"""
         self.assertEqual(collect.CLUSTER_COMMANDS['logs/message-routes.log'],
                          ('github-ci', 'exec', 'deployment/message', '--', 'tail', '-n', '2000', deploy.ROUTE_LOG))
-        checks = mock.Mock(**{'collect.return_value': [], 'collect_containers.return_value': []})
-        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, FLEET_E2E_ROOT=root), \
-                mock.patch.object(sys, 'argv', ['collect.py', 'server']), mock.patch.object(collect, 'utils_checks', lambda: checks), \
-                mock.patch.object(collect, 'redactor', lambda work: None), contextlib.redirect_stdout(io.StringIO()):
-            collect.main()
-        self.assertEqual(checks.collect_containers.call_args.kwargs, {'file_logs': {'message': deploy.ROUTE_LOG}})
+        self.assertEqual(self.collected('server')[0], {'message': install.MESSAGE_LOG})
+
+    def test_the_log_of_the_stand_in_for_the_models_is_kept_too(self):
+        """对话、向量化没成的时候，先看请求到没到它那里。那个任务没开监控，message 没有另写一份日志。"""
+        self.assertEqual(self.collected('rag', 'asked with PRIVATE'), ({}, [('stand-in.log', 'asked with <已遮>')]))
 
 
 if __name__ == '__main__':

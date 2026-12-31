@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -43,28 +44,32 @@ class Workdir:
 
     def __init__(self, root):
         self.root = Path(root).resolve()
-        self.fleet = self.root / 'fleet'                          # fresh_environment.py 的 --work-dir
+        self.fleet = self.root / 'fleet'                          # fresh_environment.py 与安装镜像的 --work-dir
         self.middleware = self.fleet / 'middleware'
+        self.services = self.fleet / 'services'
         self.environment_file = self.fleet / 'env' / f'{ENVIRONMENT}.env'
         self.service_env = self.fleet / 'service-env'
         self.public = self.fleet / 'data' / 'public'
-        self.operator = self.fleet / 'data' / 'openbao' / 'operator'
         self.images = self.root / 'images'
-        self.image_archive = self.images / 'images.tar'
         self.kube = self.root / 'kube'
         self.kubeconfig = self.kube / 'config'
         self.cluster_ca = self.kube / 'ca.crt'
         self.reviewer_token = self.kube / 'reviewer.jwt'
-        self.server = self.root / 'server'
-        self.identity = self.server / 'identity'
+        self.password = self.root / 'administrator' / 'password'  # 第一个管理员改好的口令，utils 的 rehearsal_login.py 写的
+        self.stand_in_key = self.root / 'stand-in' / 'key'        # 上游模型的替身认哪个密钥
+        self.stand_in_log = self.root / 'stand-in' / 'log'
         self.seed = self.root / 'seed.json'
         self.canary_seed = self.root / 'canary-seed.json'
         self.diagnostics = self.root / 'diagnostics'
 
+    def archive(self, bundle):
+        """一个镜像包放在哪里；有哪几个包见 images.py。"""
+        return self.images / f'{bundle}.tar'
+
     @property
     def private_files(self):
-        """不在两份参数文件里的私有材料，遮值时一起算进去。"""
-        return self.seed, self.canary_seed, self.reviewer_token, self.identity
+        """不在安装目录里的私有材料，遮值时一起算进去。"""
+        return self.seed, self.canary_seed, self.reviewer_token, self.password, self.stand_in_key
 
     @classmethod
     def current(cls):
@@ -113,6 +118,21 @@ def write_private(path, text):
     path.unlink(missing_ok=True)
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as target:
         target.write(text)
+
+
+# ---------- 这台机器的地址 ----------
+
+def route_source(text):
+    """`ip -4 route get` 输出里本机用来发包的地址。"""
+    found = re.search(r'\bsrc (\d+(?:\.\d+){3})\b', text)
+    if not found:
+        raise StepFailed('取不到这台机器主网卡的 IPv4 地址')
+    return found.group(1)
+
+
+def primary_address():
+    # 192.0.2.1 是文档保留地址：这里只查路由表，不发任何包。
+    return route_source(run(['ip', '-4', 'route', 'get', '192.0.2.1'], label='查主网卡地址').stdout)
 
 
 # ---------- 旁边的 utils ----------
