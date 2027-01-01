@@ -341,7 +341,7 @@ fleet:
 | 服务身份过滤器（提供方） | `Filter`（公共 SPI） | 取对端身份，查白名单。排在现有上下文透传过滤器之前：没通过认证的调用不会绑定租户、数据源和事务号 |
 | 服务端身份核对（消费方） | `ClientStreamFactory`（公共 SPI，签名里有内部类型） | 建流之前核对对端身份等于策略表里的 `provider` |
 | 对端身份读取 | 内部类 | 见第 5 节，补丁 2 |
-| 消费端证书更换 | 内部类 | 见第 5 节，补丁 3 |
+| 消费端 TLS 上下文 | 内部类 | 见第 5 节，补丁 3（utils 2.7.1 起直接交给 Dubbo，换证书不用另外刷新） |
 
 - 身份只来自 TLS 握手验过的证书。
 - 过滤器把调用方服务名放进调用上下文，业务代码可以读。
@@ -353,18 +353,20 @@ fleet:
 
 #### 5. 过渡补丁与删除条件
 
+utils 2.7.1（2027-01-01，Dubbo 3.3.8）撤掉了补丁 1 和补丁 3 原来的做法，下表按撤掉以后写；补丁 2、4 还在。
+
 | 补丁 | 做法 | 删除条件 | 守护测试 |
 |---|---|---|---|
-| 1. 关掉 Netty 默认主机名校验 | 模式不是 `off` 时，在任何 Netty `SslContext` 加载之前，由代码设置 `io.netty.handler.ssl.defaultEndpointVerificationAlgorithm=NONE`，随即自检 | 升到含 #16590 的 Dubbo（预计 3.3.8） | 属性生效时，reactor-netty 与 JDK 的 HTTP 客户端遇到主机名不符的证书仍然拒绝；自检失败就启动失败 |
+| 1. 关掉 Netty 默认主机名校验（2.7.1 已撤） | 以前改整个 JVM 的 Netty 缺省值。现在只有交给 Dubbo 的那一个客户端上下文不核主机名，握手时核对方在本信任域里；同一 JVM 里别的 Netty 客户端照缺省核主机名 | 已撤 | 同一份只有服务名的证书：交我们的上下文能连上，交普通证书因主机名不符连不上 |
 | 2. 读对端证书 | 按远端地址在 `PortUnificationExchanger.getServers()` 里找服务端，取连接，反射调 `getNioChannel()`，读通道属性 `ssl-session`。任何一步取不到都按“没有身份”处理 | 上游给 Triple 暴露 TLS 会话的公共接口 | 真实 Triple 加 TLS，提供方看到的身份等于调用方证书里的身份 |
-| 3. 消费端更换证书 | 身份来源通知证书已更换时，按 Dubbo 内部结构重建各连接客户端的 `SslContext`，之后新建的连接（含断线重连）出示新证书；已建立的连接不动（与上游 #16640 相同） | 升到含 #16640 的 Dubbo（预计 3.3.8） | 不刷新时断线重连仍出示原证书（上游修好后这条失败，提醒删除）；刷新后已建立的连接不变，断线重连出示新证书 |
+| 3. 消费端更换证书（2.7.1 换了做法） | 以前证书一换就用反射重建各连接客户端的 `SslContext`。现在由 `FleetClientTls` 把我们自己的长期上下文直接交给 Dubbo，每次握手现取证书与信任包，之后新建的连接（含断线重连）出示新证书；已建立的连接不动。这个类放在 Dubbo 的包里，因为它用的 `PreparedClientCert` 只在包内可见 | Dubbo 让自定义证书提供器给的证书也能更新，或者把直接给上下文的做法公开。3.3.8 自带的更新（#16640，`dubbo.ssl.refresh-interval-ms`）只管它自己读的证书文件，又按实例地址核证书，用不上 | 提供器给普通证书时，断线重连仍出示原证书（上游改了这条会失败，提醒重看）；用我们的上下文，已建立的连接不变，断线重连出示新证书 |
 | 4. 不经过滤器链的调用求服务端期望 | 消费方建流时调用线程上没有期望的，只认 Dubbo 取提供方元数据时自己建的引用（`MetadataService`、`MetadataServiceV2`：3.3.7 的 `MetadataUtils#referMetadataService` 取协议时不要包装，开了 auth 也只挂 `-default,consumersign`，没有消费方过滤器）：反射读 `TripleClientCall` 的 `requestMetadata.service` 得到接口名（3.3.7 在调建流工厂前已赋值），是这两个才按框架接口的规则求期望；其余不经过滤器链的调用（接口名取自 URL 路径，应用级服务发现时由对端提供）与读不到接口名的，两种模式都按“没有期望”拒绝（utils 2.1.4 加、2.1.5 收窄，第七轮） | Dubbo 取元数据的引用改为带过滤器链，或 Dubbo 提供核对服务端证书身份的扩展点（与服务端身份核对同删） | 真实 Triple 加 TLS，照 `MetadataUtils` 建不带过滤器链的引用：元数据接口在信任域内放行；业务接口、路径写成框架包名的调用两种模式都按“没有期望”拒绝；补丁所读的内部字段另有守护 |
 
 身份过滤器不能被配置去掉（utils 2.1.5，第七轮）：白名单与服务端期望都在两个 Dubbo 过滤器里执行，而 Dubbo 的 filter 配置能去掉它们（`-名字`、`-default`）。启动模式不是 `off` 时，服务或引用最终的 filter 配置（提供方、消费方配置与服务、引用自己的按 Dubbo 拼 URL 的口径合起来，含配置中心的外部配置）去掉了身份过滤器，就在导出或引用之前启动失败；显式列回的照常。Dubbo 自己在内部模块导出的 `MetadataService`、`MetadataServiceV2` 除外（utils 2.1.6，第八轮）：Dubbo 建它们时固定 `filter=-default`（框架接口不经过滤器链），这两个接口正是消费端不经过滤器链时只认的两个，调用方仍要过 mTLS 握手（框架接口接受信任域内任意身份）；业务模块里的同名接口、Dubbo 其他内部服务（指标服务、MCP 等）照常核对，要打开那些服务先定身份怎么核对。共享 `dubbo.yaml` 设 `dubbo.registry.use-as-config-center: false`：没配配置中心时 Dubbo 会把注册中心当配置中心、读注册分组里的 `dubbo.properties`，而服务账号对注册分组有写权限。本服务群不用 Dubbo 的动态配置与治理规则，灰度路由靠静态标签。
 
-- 补丁 1 关掉的是整个 JVM 的 Netty 默认主机名校验，靠服务端身份核对顶上。已读源码确认：reactor-netty 的 HTTP 客户端会在每个连接上显式打开主机名校验；rag 调引擎用的是 JDK 客户端，不走 Netty。
-- 服务端身份核对用的是公共扩展点。3.3.8 起，如果能为每个引用配置期望的服务器名，就可以改用原生主机名校验去核对 DNS SAN，届时再评估删除。
-- 握手失败时调用方只看到“没有可用提供方”。交付文档要写明排查入口：消费端日志里 `SslClientTlsHandler` 的 ERROR “TLS negotiation failed when connecting to remote server.”（附失败原因）和随后 `NettyConnectionHandler` 的 “Channel error”，提供方日志里 `SslServerTlsHandler` 的 ERROR。
+- 消费端的 Dubbo 连接不核主机名，靠握手时核信任域、建流前核服务端身份顶上。3.3.8 建连接时把实例地址交给 Netty，缺省要和证书对得上，而我们的证书里只有服务名（2027-01-01 实测：只升版本、不给我们自己的上下文，TLS 用例 15 个里 11 个失败）。
+- 服务端身份核对用的是公共扩展点。3.3.8 有 `ssl.server-name`，但只能在代码里逐条连接设，配不到每个引用上，所以没有改用原生主机名校验去核对 DNS SAN。
+- 握手失败时调用方只看到“没有可用提供方”。交付文档要写明排查入口：消费端日志里 `NettyConnectionClient` 的 WARN “Failed to start NettyConnectionClient …: TLS handshake failed”（原因写在它的 Caused by 里），之后每次重连失败打 ERROR “Failed to connect to server”；提供方日志里 `NettyPortUnificationServerHandler` 的 ERROR “Port unification TLS handshake failed”（3.3.8 实测）。
 
 #### 6. 模式与切换
 
